@@ -323,9 +323,9 @@ for every target is simpler than choosing per host.
   `utls.HelloChrome_Auto`) | `firefox` (`HelloFirefox_Auto`). It is engine-wide, with no
   per-profile override. The uTLS version is pinned in `go.mod`, because `_Auto` follows the
   library version.
-- **ALPN.** It offers `h2` and `http/1.1`, as the browser does. The negotiated protocol picks the
-  transport: `golang.org/x/net/http2` for `h2`, and HTTP/1.1 otherwise. Connections are pooled per
-  (host, port, proxy). `net/http` can't do this alone: it only detects `h2` on a `*crypto/tls.Conn`.
+- **ALPN.** It offers `h2` and `http/1.1`, as the browser does. The negotiated protocol is
+  handled by `net/http`: its bundled HTTP/2 runs over the uTLS connection for `h2`, HTTP/1.1
+  otherwise (Go 1.27+). Connections are pooled per (host, port, proxy).
 - **Out of scope.** HTTP/2 frame fingerprints (SETTINGS, priority, header order) stay Go's.
 - **User agent.** The ClientHello says "Chrome", so identities should send a Chrome UA. The
   built-in defaults set one (admission.md). A mismatch isn't checked; it's the operator's

@@ -45,38 +45,34 @@ func (b *Backend) resolve(ctx context.Context, host string) ([]netip.Addr, error
 	return ips, nil
 }
 
-// connect opens a new connection to one of the checked ips, through the proxy if any, and
-// runs the uTLS handshake for https. It returns the connection and the negotiated protocol
-// ("h2" or "http/1.1").
-func (b *Backend) connect(ctx context.Context, key poolKey, ips []netip.Addr, px *url.URL) (net.Conn, string, error) {
+// connect opens a new connection to one of the checked ips on port, through the proxy if any,
+// and for https runs the uTLS handshake with SNI host. The TLS connection is wrapped so that
+// net/http sees the negotiated ALPN protocol.
+func (b *Backend) connect(ctx context.Context, scheme, host, port string, ips []netip.Addr, px *url.URL) (net.Conn, error) {
 	dctx, cancel := context.WithTimeout(ctx, b.dialTimeout)
 	defer cancel()
 	var raw net.Conn
 	var err error
 	for _, ip := range ips {
-		addr := net.JoinHostPort(ip.Unmap().String(), key.port)
+		addr := net.JoinHostPort(ip.Unmap().String(), port)
 		raw, err = b.dialVia(dctx, px, addr)
 		if err == nil || dctx.Err() != nil {
 			break
 		}
 	}
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	if key.scheme == "http" {
-		return raw, "http/1.1", nil
+	if scheme == "http" {
+		return raw, nil
 	}
 	hctx, hcancel := context.WithTimeout(ctx, b.handshakeTimeout)
 	defer hcancel()
-	uc, err := b.handshake(hctx, raw, key.host, false)
+	uc, err := b.handshake(hctx, raw, host, false)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	proto := uc.ConnectionState().NegotiatedProtocol
-	if proto != "h2" {
-		proto = "http/1.1"
-	}
-	return uc, proto, nil
+	return &utlsConn{UConn: uc}, nil
 }
 
 // handshake runs a uTLS client handshake on raw with SNI and verification name serverName.
