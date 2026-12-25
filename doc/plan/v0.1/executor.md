@@ -249,7 +249,11 @@ Request mapping:
 
 - `POST /` with a JSON body and `Accept: application/json`.
 - Always sent: `x-no-cache: true` and `base: final`.
-- From the identity: `setCookies`, `customHeader`, `userAgent`, `locale`, `proxyUrl`.
+- From the identity: cookies in the `x-set-cookie` header (`name=value` joined by `, `, `%` escaped
+  as `%25`), and `customHeader`, `userAgent`, `locale`, `proxyUrl`. The `setCookies` body field
+  is ignored by the pinned image (an absent header still counts as present), verified
+  2026-12-25. Reader re-encodes cookie values on the wire (`=` → `%3D`), so values outside the
+  URL-safe set reach the target changed.
 - From the profile's `reader` block: `engine`, `respondTiming`, `respondWith`, selectors,
   the `markdown` style, `timeout`. There are no per-request options.
 
@@ -275,7 +279,7 @@ no warning. The adapter splits it into lines:
 
 | Reader response | Result |
 |---|---|
-| 200, no target-status line | `Target{ok, 0}`, `FinalURL = data.url`, `Body = data.content` (may be empty, e.g. a target 204) |
+| 200, no target-status line | `Target{ok, 0}`, `FinalURL = data.url`, `Body` = `data.content` (markdown), `data.html` or `data.text`, following `respond_with` (may be empty, e.g. a target 204) |
 | 200, a target-status line with code `n` | `Target{client_error \| server_error, n}`, body kept (it may be Chrome's "HTTP ERROR" page) |
 | non-200 with `{name, message}` | mapped by `name`, then by `message` (below) |
 | connection error or timeout to Reader | `backend_unavailable` (`target_timeout` if our deadline expired first) |
