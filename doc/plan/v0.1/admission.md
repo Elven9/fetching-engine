@@ -157,7 +157,8 @@ Rules:
 - `data_paths` are globs on the URL path. `*` matches within one segment, `**` across segments.
 - `reader` holds the Reader options for the profile. It is the only source of Reader options.
   These are never allowed: `viewport`, injected scripts, and the LLM options (`instruction`,
-  `json_schema`, `with_generated_alt`).
+  `json_schema`, `with_generated_alt`). The effective profile may not combine `engine: browser`
+  with `respond_with: html`: the pinned Reader refuses it (500 "Not implemented").
 - `retry.on` lists error classes (executor.md) and target status codes as strings. Listing
   `canceled`, `internal`, `target_forbidden`, `body_too_large` or `reader_contract` fails the load:
   retrying them can't help.

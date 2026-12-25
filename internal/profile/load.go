@@ -77,6 +77,9 @@ func Parse(data []byte) (*Config, error) {
 	if err := checkIdentity(cfg.Defaults, cfg.Identities, "defaults"); err != nil {
 		return nil, err
 	}
+	if err := checkReader(cfg.Defaults, "defaults"); err != nil {
+		return nil, err
+	}
 
 	matchOwner := map[string]string{}
 	for _, name := range slices.Sorted(maps.Keys(raw.Profiles)) {
@@ -98,6 +101,9 @@ func Parse(data []byte) (*Config, error) {
 		if err := checkIdentity(p, cfg.Identities, path); err != nil {
 			return nil, err
 		}
+		if err := checkReader(p, path); err != nil {
+			return nil, err
+		}
 		for i, m := range p.Match {
 			if other, dup := matchOwner[m]; dup {
 				return nil, fmt.Errorf("%s.match[%d]: %q is already matched by profile %q", path, i, m, other)
@@ -110,6 +116,16 @@ func Parse(data []byte) (*Config, error) {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// checkReader rejects Reader option combinations the pinned Reader image refuses. It runs on
+// the effective (merged) profile, so a combination split across defaults and a profile is
+// caught too.
+func checkReader(p *Profile, path string) error {
+	if p.Reader.Engine == "browser" && p.Reader.RespondWith == "html" {
+		return fmt.Errorf("%s.reader: engine browser with respond_with html is not allowed: Reader refuses it (500 Not implemented); leave engine unpinned or use curl", path)
+	}
+	return nil
 }
 
 // decodeFile decodes data strictly. It returns nil for an empty document.
