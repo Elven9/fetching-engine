@@ -1,8 +1,10 @@
 // Package httpbackend is the executor's HTTP backend (executor.md, Backend: HTTP).
 //
 // Every TLS connection it makes, to a target or to an https proxy, uses uTLS with a browser
-// ClientHello. The negotiated ALPN protocol picks the transport: golang.org/x/net/http2 for h2,
-// a minimal HTTP/1.1 client otherwise. Connections are pooled per (scheme, host, port, proxy).
+// ClientHello. The backend dials the connections itself and turns each into a net/http
+// ClientConn (Transport.NewClientConn), which reads the negotiated ALPN protocol from it: the
+// bundled HTTP/2 for h2, HTTP/1.1 otherwise (Go 1.27+). The backend pools the ClientConns per
+// (scheme, host, port, proxy).
 //
 // The backend resolves every host itself and refuses with target_forbidden if any resolved IP
 // is forbidden by the Private Network Policy (package netpolicy). It does so on every request
@@ -32,7 +34,6 @@ import (
 	"time"
 
 	utls "github.com/refraction-networking/utls"
-	"golang.org/x/net/http2"
 
 	"github.com/Elven9/fetch-engine/internal/executor"
 	"github.com/Elven9/fetch-engine/internal/profile"
@@ -41,14 +42,14 @@ import (
 const (
 	defaultDialTimeout      = 10 * time.Second
 	defaultHandshakeTimeout = 10 * time.Second
-	// maxIdlePerKey caps idle HTTP/1.1 connections kept per pool key.
+	// maxIdlePerKey caps idle connections kept per (scheme, host, port, proxy).
 	maxIdlePerKey = 4
 	// idleTimeout closes pooled connections that stayed unused this long.
 	idleTimeout = 90 * time.Second
 	// redirectDrainLimit is how much of a followed redirect's body is read so the connection
 	// can be reused. A longer body closes the connection instead.
 	redirectDrainLimit = 64 << 10
-	// maxHeaderBytes bounds an HTTP/1.1 response header block.
+	// maxHeaderBytes bounds a response header block.
 	maxHeaderBytes = 1 << 20
 )
 
@@ -79,16 +80,16 @@ type Backend struct {
 	roots    *x509.CertPool
 	dial     func(ctx context.Context, network, addr string) (net.Conn, error)
 	resolver Resolver
-	h2       *http2.Transport
 
 	// Overridable by tests.
 	dialTimeout      time.Duration
 	handshakeTimeout time.Duration
 	now              func() time.Time
 
+	transport *http.Transport // makes the connections; see newTransport
+
 	mu   sync.Mutex
-	idle map[poolKey][]*h1Conn
-	h2cc map[poolKey][]*http2.ClientConn
+	pool map[poolKey][]*pooledConn
 }
 
 var _ executor.Backend = (*Backend)(nil)
@@ -113,16 +114,9 @@ func New(opts Options) (*Backend, error) {
 		dialTimeout:      defaultDialTimeout,
 		handshakeTimeout: defaultHandshakeTimeout,
 		now:              time.Now,
-		idle:             map[poolKey][]*h1Conn{},
-		h2cc:             map[poolKey][]*http2.ClientConn{},
-		h2: &http2.Transport{
-			// The body is returned as the target sent it; nothing is requested or decoded
-			// behind the caller's back.
-			DisableCompression: true,
-			IdleConnTimeout:    idleTimeout,
-			ReadIdleTimeout:    30 * time.Second,
-		},
+		pool:             map[poolKey][]*pooledConn{},
 	}
+	b.transport = b.newTransport()
 	if b.dial == nil {
 		d := &net.Dialer{}
 		b.dial = d.DialContext
@@ -138,28 +132,26 @@ func (b *Backend) Kind() executor.BackendKind { return executor.BackendHTTP }
 
 // CloseIdleConnections closes pooled connections that are not carrying a request.
 func (b *Backend) CloseIdleConnections() {
+	var closing []*http.ClientConn
 	b.mu.Lock()
-	idle := b.idle
-	b.idle = map[poolKey][]*h1Conn{}
-	var keep = map[poolKey][]*http2.ClientConn{}
-	var closeH2 []*http2.ClientConn
-	for k, ccs := range b.h2cc {
-		for _, cc := range ccs {
-			if cc.State().StreamsActive == 0 {
-				closeH2 = append(closeH2, cc)
+	for k, pcs := range b.pool {
+		live := pcs[:0]
+		for _, pc := range pcs {
+			if pc.cc.InFlight() == 0 {
+				closing = append(closing, pc.cc)
 			} else {
-				keep[k] = append(keep[k], cc)
+				live = append(live, pc)
 			}
 		}
-	}
-	b.h2cc = keep
-	b.mu.Unlock()
-	for _, pcs := range idle {
-		for _, pc := range pcs {
-			_ = pc.conn.Close()
+		clear(pcs[len(live):])
+		if len(live) == 0 {
+			delete(b.pool, k)
+		} else {
+			b.pool[k] = live
 		}
 	}
-	for _, cc := range closeH2 {
+	b.mu.Unlock()
+	for _, cc := range closing {
 		_ = cc.Close()
 	}
 }
@@ -360,9 +352,10 @@ func (b *Backend) do(ctx context.Context, method string, u *url.URL, h http.Head
 	}
 	hreq.Header = h
 
-	// One timer, re-armed per phase: response headers, then the whole body. Both use the
+	// One timer, re-armed per phase: response headers (from the moment a connection is in
+	// hand, so dial and TLS keep their own deadlines), then the whole body. Both use the
 	// profile's http.timeout. When it fires it cancels rctx with a timeout cause, which aborts
-	// an h2 stream and, for HTTP/1.1, sets the connection's read deadline to the past.
+	// the exchange and any blocked body read.
 	timer := time.AfterFunc(time.Hour, func() {})
 	timer.Stop()
 	defer func() { timer.Stop() }()
@@ -373,7 +366,8 @@ func (b *Backend) do(ctx context.Context, method string, u *url.URL, h http.Head
 		}
 	}
 
-	resp, err := b.roundTrip(rctx, hreq, key, ips, px, func() { arm(errHeaderTimeout) })
+	dt := &dialTarget{host: host, ips: ips, px: px}
+	resp, err := b.roundTrip(rctx, hreq, key, dt, func() { arm(errHeaderTimeout) })
 	if err != nil {
 		return nil, classify(ctx, rctx, err)
 	}
