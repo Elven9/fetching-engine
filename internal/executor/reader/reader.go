@@ -80,6 +80,9 @@ func (b *Backend) Fetch(ctx context.Context, req executor.Request) (executor.Res
 	hreq.Header.Set("Content-Type", "application/json")
 	hreq.Header.Set("Accept", "application/json")
 	hreq.Header.Set("x-no-cache", "true")
+	if c := cookieHeader(req.Identity.Cookies); c != "" {
+		hreq.Header.Set("x-set-cookie", c)
+	}
 
 	resp, err := b.client.Do(hreq)
 	if err != nil {
@@ -94,7 +97,7 @@ func (b *Backend) Fetch(ctx context.Context, req executor.Request) (executor.Res
 	if resp.StatusCode != http.StatusOK {
 		return executor.Response{}, mapFailure(resp.StatusCode, raw)
 	}
-	return b.mapSuccess(req.URL, raw, contentType(opts.RespondWith))
+	return b.mapSuccess(req.URL, raw, opts.RespondWith)
 }
 
 // readerOptions returns the request's Reader options, or the built-in defaults when absent.
@@ -117,7 +120,6 @@ func timeoutOf(opts profile.ReaderOptions) time.Duration {
 type requestBody struct {
 	URL             string            `json:"url"`
 	Base            string            `json:"base"`
-	SetCookies      []string          `json:"setCookies,omitempty"`
 	CustomHeader    map[string]string `json:"customHeader,omitempty"`
 	UserAgent       string            `json:"userAgent,omitempty"`
 	Locale          string            `json:"locale,omitempty"`
@@ -157,15 +159,6 @@ func buildBody(url string, id executor.ResolvedIdentity, opts profile.ReaderOpti
 		WaitForSelector: opts.WaitForSelector,
 		Timeout:         int(math.Ceil(timeoutOf(opts).Seconds())),
 	}
-	// Reader parses setCookies as Set-Cookie strings ("name=value[; attrs]").
-	for _, c := range id.Cookies {
-		if c == nil {
-			continue
-		}
-		if s := c.String(); s != "" {
-			body.SetCookies = append(body.SetCookies, s)
-		}
-	}
 	if len(id.Headers) > 0 {
 		body.CustomHeader = make(map[string]string, len(id.Headers))
 		for k, vs := range id.Headers {
@@ -186,7 +179,24 @@ func buildBody(url string, id executor.ResolvedIdentity, opts profile.ReaderOpti
 	return body
 }
 
-// contentType maps respondWith to the media type of data.content; empty means markdown.
+// cookieHeader builds Reader's x-set-cookie header from the identity's cookies.
+//
+// Cookies go in the header, not in the setCookies body field: the pinned Reader image reads
+// the header first, and a missing header still counts as present, so setCookies is always
+// ignored (verified against the test Reader on 2026-12-25). Reader splits the header on ", "
+// and URL-decodes each value, so "%" is escaped to keep values intact.
+func cookieHeader(cookies []*http.Cookie) string {
+	parts := make([]string, 0, len(cookies))
+	for _, c := range cookies {
+		if c == nil || c.Name == "" {
+			continue
+		}
+		parts = append(parts, c.Name+"="+strings.ReplaceAll(c.Value, "%", "%25"))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// contentType maps respondWith to the media type of the returned body; empty means markdown.
 func contentType(respondWith string) string {
 	switch respondWith {
 	case "html":
@@ -215,13 +225,29 @@ type successEnvelope struct {
 	Data json.RawMessage `json:"data"`
 }
 
+// successData is Reader's data object. The body is in the field named after respondWith:
+// content (markdown), html or text.
 type successData struct {
 	URL     string `json:"url"`
 	Content string `json:"content"`
+	HTML    string `json:"html"`
+	Text    string `json:"text"`
 	Warning string `json:"warning"`
 }
 
-func (b *Backend) mapSuccess(target string, raw []byte, ctype string) (executor.Response, error) {
+// body returns the data field that holds the body for respondWith.
+func (d successData) body(respondWith string) string {
+	switch respondWith {
+	case "html":
+		return d.HTML
+	case "text":
+		return d.Text
+	default:
+		return d.Content
+	}
+}
+
+func (b *Backend) mapSuccess(target string, raw []byte, respondWith string) (executor.Response, error) {
 	var env successEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return executor.Response{}, executor.NewError(executor.ClassReaderContract, "reader 200 body is not JSON: "+err.Error())
@@ -237,8 +263,8 @@ func (b *Backend) mapSuccess(target string, raw []byte, ctype string) (executor.
 	res := executor.Response{
 		Target:      executor.TargetStatus{Class: executor.TargetOK, Code: 0},
 		FinalURL:    data.URL,
-		ContentType: ctype,
-		Body:        []byte(data.Content),
+		ContentType: contentType(respondWith),
+		Body:        []byte(data.body(respondWith)),
 	}
 	found := false
 	for line := range strings.SplitSeq(data.Warning, "\n") {
