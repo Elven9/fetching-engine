@@ -26,7 +26,7 @@ type Meta struct {
 	Size        int64             `json:"size"`
 	SHA256      string            `json:"sha256"`
 	CreatedAt   time.Time         `json:"created_at"`
-	ExpiresAt   time.Time         `json:"expires_at"`
+	ExpiresAt   time.Time         `json:"expires_at,omitzero"`
 	Labels      map[string]string `json:"labels,omitempty"`
 }
 

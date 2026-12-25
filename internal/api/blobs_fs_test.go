@@ -37,6 +37,9 @@ func TestStoredResultIsServedBackFromTheFilesystemStore(t *testing.T) {
 	if meta.Code != http.StatusOK || got["size"] != float64(8) || got["version"] != float64(1) {
 		t.Errorf("meta status %d, body %v", meta.Code, got)
 	}
+	if _, ok := got["expires_at"]; ok {
+		t.Errorf("meta has expires_at %v for a blob stored without expiry", got["expires_at"])
+	}
 }
 
 func TestUnknownOrForgedRefIsBlobNotFoundOnTheFilesystemStore(t *testing.T) {
