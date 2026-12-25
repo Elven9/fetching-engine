@@ -17,6 +17,7 @@ const (
 	EnvBlobRoot     = "FETCH_ENGINE_BLOB_ROOT"
 	EnvDrainTimeout = "FETCH_ENGINE_DRAIN_TIMEOUT"
 	EnvToken        = "FETCH_ENGINE_TOKEN"
+	EnvLogLevel     = "FETCH_ENGINE_LOG_LEVEL"
 )
 
 // ConfigFromArgs builds a Config from command-line flags, falling back to environment
@@ -47,8 +48,12 @@ func ConfigFromArgs(args []string, getenv func(string) string, out io.Writer) (C
 	fs.StringVar(&cfg.ReaderURL, "reader-url", env(EnvReaderURL, ""), "Jina Reader base URL, required (env "+EnvReaderURL+")")
 	fs.StringVar(&cfg.BlobRoot, "blob-root", env(EnvBlobRoot, ""), "blob store root directory, required (env "+EnvBlobRoot+")")
 	fs.DurationVar(&cfg.DrainTimeout, "drain-timeout", drainDefault, "how long in-flight requests may finish on shutdown (env "+EnvDrainTimeout+")")
+	logLevel := fs.String("log-level", env(EnvLogLevel, "info"), "log level: debug, info, warn or error; debug also logs leases held too long (env "+EnvLogLevel+")")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
+	}
+	if err := cfg.LogLevel.UnmarshalText([]byte(*logLevel)); err != nil {
+		return Config{}, fmt.Errorf("log level: %w", err)
 	}
 	if fs.NArg() > 0 {
 		return Config{}, fmt.Errorf("unexpected arguments: %v", fs.Args())

@@ -2,6 +2,7 @@ package app
 
 import (
 	"io"
+	"log/slog"
 	"testing"
 	"time"
 )
@@ -55,6 +56,27 @@ func TestFlagsOverrideEnvironment(t *testing.T) {
 	}
 	if cfg.Listen != "127.0.0.1:7000" || cfg.ReaderURL != "http://flag:1" || cfg.DrainTimeout != time.Minute {
 		t.Errorf("got %+v", cfg)
+	}
+}
+
+func TestLogLevelDefaultsToInfoAndCanBeSetToDebug(t *testing.T) {
+	cfg, err := ConfigFromArgs(nil, envOf(nil), io.Discard)
+	if err != nil || cfg.LogLevel != slog.LevelInfo {
+		t.Fatalf("default level %v, err %v", cfg.LogLevel, err)
+	}
+	cfg, err = ConfigFromArgs(nil, envOf(map[string]string{EnvLogLevel: "debug"}), io.Discard)
+	if err != nil || cfg.LogLevel != slog.LevelDebug {
+		t.Fatalf("env level %v, err %v", cfg.LogLevel, err)
+	}
+	cfg, err = ConfigFromArgs([]string{"-log-level", "warn"}, envOf(map[string]string{EnvLogLevel: "debug"}), io.Discard)
+	if err != nil || cfg.LogLevel != slog.LevelWarn {
+		t.Fatalf("flag level %v, err %v", cfg.LogLevel, err)
+	}
+}
+
+func TestInvalidLogLevelIsAnError(t *testing.T) {
+	if _, err := ConfigFromArgs([]string{"-log-level", "loud"}, envOf(nil), io.Discard); err == nil {
+		t.Error("invalid log level was accepted")
 	}
 }
 

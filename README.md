@@ -27,6 +27,7 @@ Each flag falls back to its environment variable; a flag wins over the variable.
 | `-reader-url` | `FETCH_ENGINE_READER_URL` | required | Jina Reader base URL |
 | `-blob-root` | `FETCH_ENGINE_BLOB_ROOT` | required | Root directory of the filesystem blob store |
 | `-drain-timeout` | `FETCH_ENGINE_DRAIN_TIMEOUT` | `30s` | How long in-flight requests may finish on shutdown |
+| `-log-level` | `FETCH_ENGINE_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`; `debug` also logs leases held too long |
 | — | `FETCH_ENGINE_TOKEN` | none | Optional static bearer token (environment only) |
 
 Both files are read once at startup; any change needs a restart. Invalid config, a missing

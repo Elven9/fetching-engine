@@ -44,6 +44,7 @@ type Config struct {
 	Token        string        // optional static bearer token; "" = no authentication
 	DrainTimeout time.Duration // 0 = DefaultDrainTimeout
 	Logger       *slog.Logger  // nil = discard
+	LogLevel     slog.Level    // used by cmd/server to build Logger; debug enables the lease log
 
 	// HTTP overrides the HTTP backend's RootCAs, Dial and Resolver. Meant for tests; the zero
 	// value uses the system roots, net.Dialer and net.DefaultResolver. Hello is ignored: it
