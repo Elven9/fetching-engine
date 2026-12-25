@@ -154,16 +154,6 @@ func recv(t *testing.T, ch <-chan scheduler.FetchResult) scheduler.FetchResult {
 	return scheduler.FetchResult{}
 }
 
-func (e *env) noResult(ch <-chan scheduler.FetchResult) {
-	e.t.Helper()
-	e.settle()
-	select {
-	case r := <-ch:
-		e.t.Fatalf("unexpected result %+v", r)
-	default:
-	}
-}
-
 func okRes() executor.AttemptResult {
 	return codeRes(200, 0)
 }
