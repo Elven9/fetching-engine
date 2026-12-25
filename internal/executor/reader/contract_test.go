@@ -23,11 +23,15 @@ package reader_test
 //	FETCH_ENGINE_READER_TARGET_EMPTY         https://httpbin.org/bytes/0 (fetched with engine curl)
 //	FETCH_ENGINE_READER_TARGET_PRIVATE       http://10.0.0.1/
 //	FETCH_ENGINE_READER_TARGET_LOOPBACK      http://127.0.0.1/
+//	FETCH_ENGINE_READER_TARGET_ECHO_COOKIES  https://httpbin.org/cookies (echoes request cookies)
+//	FETCH_ENGINE_READER_TARGET_ECHO_HEADERS  https://httpbin.org/headers (echoes request headers)
 
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -117,6 +121,67 @@ func TestContract(t *testing.T) {
 			}
 			if !tc.want.empty && tc.want.target == ok && len(resp.Body) == 0 {
 				t.Errorf("Body is empty, want content")
+			}
+		})
+	}
+}
+
+// TestContractIdentityReachesTheTarget checks that identity cookies and headers sent to Reader
+// arrive at the target, on both engines.
+func TestContractIdentityReachesTheTarget(t *testing.T) {
+	base := os.Getenv("FETCH_ENGINE_READER_URL")
+	if base == "" {
+		t.Skip("FETCH_ENGINE_READER_URL not set; skipping the Reader contract test")
+	}
+	backend := reader.New(base, nil)
+	id := executor.ResolvedIdentity{
+		Cookies: []*http.Cookie{{Name: "fe_sess", Value: "abc123"}, {Name: "fe_lang", Value: "zh"}},
+		Headers: http.Header{"X-Fe-Token": {"tok-xyz"}},
+	}
+	for _, engine := range []string{"curl", "browser"} {
+		for _, tc := range []struct {
+			name, url string
+			want      []string
+		}{
+			{"cookies", envOr("FETCH_ENGINE_READER_TARGET_ECHO_COOKIES", "https://httpbin.org/cookies"), []string{"fe_sess", "abc123", "fe_lang"}},
+			{"headers", envOr("FETCH_ENGINE_READER_TARGET_ECHO_HEADERS", "https://httpbin.org/headers"), []string{"X-Fe-Token", "tok-xyz"}},
+		} {
+			t.Run(engine+" "+tc.name, func(t *testing.T) {
+				opts := profile.BuiltinDefaults().Reader
+				opts.Engine = engine
+				resp, err := backend.Fetch(context.Background(), executor.Request{URL: tc.url, Method: "GET", Identity: id, Reader: &opts})
+				if err != nil {
+					t.Fatalf("Fetch: %v", err)
+				}
+				for _, w := range tc.want {
+					if !strings.Contains(string(resp.Body), w) {
+						t.Errorf("body does not contain %q: %s", w, resp.Body)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestContractEveryRespondWithReturnsABody checks that the body is found for each respondWith.
+func TestContractEveryRespondWithReturnsABody(t *testing.T) {
+	base := os.Getenv("FETCH_ENGINE_READER_URL")
+	if base == "" {
+		t.Skip("FETCH_ENGINE_READER_URL not set; skipping the Reader contract test")
+	}
+	backend := reader.New(base, nil)
+	for _, rw := range []string{"markdown", "html", "text"} {
+		t.Run(rw, func(t *testing.T) {
+			opts := profile.BuiltinDefaults().Reader
+			opts.RespondWith = rw
+			resp, err := backend.Fetch(context.Background(), executor.Request{
+				URL: envOr("FETCH_ENGINE_READER_TARGET_OK", "https://example.com/"), Method: "GET", Reader: &opts,
+			})
+			if err != nil {
+				t.Fatalf("Fetch: %v", err)
+			}
+			if len(resp.Body) == 0 {
+				t.Error("Body is empty, want content")
 			}
 		})
 	}

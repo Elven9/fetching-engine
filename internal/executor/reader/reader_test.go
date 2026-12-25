@@ -115,6 +115,7 @@ func TestRequestShape(t *testing.T) {
 		"Content-Type": "application/json",
 		"Accept":       "application/json",
 		"X-No-Cache":   "true",
+		"X-Set-Cookie": "JSESSIONID=ABCD, lang=zh",
 	} {
 		if got := gotHeader.Get(k); got != want {
 			t.Errorf("header %s = %q, want %q", k, got, want)
@@ -123,7 +124,6 @@ func TestRequestShape(t *testing.T) {
 	want := map[string]any{
 		"url":             targetURL,
 		"base":            "final",
-		"setCookies":      []any{"JSESSIONID=ABCD", "lang=zh"},
 		"customHeader":    map[string]any{"Authorization": "Bearer t", "X-Multi": "a, b"},
 		"userAgent":       "UA/1",
 		"locale":          "zh-TW",
@@ -270,6 +270,61 @@ func TestContentTypeFollowsRespondWith(t *testing.T) {
 				t.Errorf("ContentType = %q, want %q", resp.ContentType, want)
 			}
 		})
+	}
+}
+
+func TestBodyComesFromTheDataFieldNamedByRespondWith(t *testing.T) {
+	srv := recorded(t, 200, okEnvelope(map[string]any{
+		"url": targetURL, "content": "the markdown", "html": "<p>the html</p>", "text": "the text",
+	}))
+	for respondWith, want := range map[string]string{
+		"":         "the markdown",
+		"markdown": "the markdown",
+		"html":     "<p>the html</p>",
+		"text":     "the text",
+	} {
+		t.Run(respondWith, func(t *testing.T) {
+			req := executor.Request{URL: targetURL, Reader: &profile.ReaderOptions{RespondWith: respondWith, Timeout: time.Second}}
+			resp, err := fetch(t, srv, req)
+			if err != nil {
+				t.Fatalf("Fetch: %v", err)
+			}
+			if string(resp.Body) != want {
+				t.Errorf("Body = %q, want %q", resp.Body, want)
+			}
+		})
+	}
+}
+
+func TestCookieValuesArePercentEscapedForReader(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("x-set-cookie")
+		_, _ = io.WriteString(w, okEnvelope(map[string]any{"url": targetURL, "content": "c"}))
+	}))
+	defer srv.Close()
+	req := defaultRequest()
+	req.Identity.Cookies = []*http.Cookie{{Name: "a", Value: "x%41y=="}}
+	if _, err := fetch(t, srv, req); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if got != "a=x%2541y==" {
+		t.Errorf("x-set-cookie = %q, want %q", got, "a=x%2541y==")
+	}
+}
+
+func TestNoCookieHeaderWithoutIdentityCookies(t *testing.T) {
+	present := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, present = r.Header["X-Set-Cookie"]
+		_, _ = io.WriteString(w, okEnvelope(map[string]any{"url": targetURL, "content": "c"}))
+	}))
+	defer srv.Close()
+	if _, err := fetch(t, srv, defaultRequest()); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if present {
+		t.Error("x-set-cookie sent without identity cookies")
 	}
 }
 
