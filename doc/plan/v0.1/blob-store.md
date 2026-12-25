@@ -1,15 +1,14 @@
 # Component: Blob Store
 
-Status: reviewed (2026-12-10). Parent: [v0.1-design.md](../../v0.1-design.md).
+Status: final (2026-12-25). Parent: [v0.1-design.md](../../v0.1-design.md).
 
 ## Responsibility
 
 Store, retrieve and delete immutable content. It does nothing else.
 
 - **No policy.** The store doesn't decide whether to write, which version number to use, when
-  content changed, or when to delete. Callers make those decisions (diff and versioning: the
-  Result handler; storage modes and cache policy: see api-server.md and the later cache / state
-  design).
+  content changed, or when to delete. Callers make those decisions. In v0.1 the only caller
+  is the API handler, which writes each `stored` result once under its request ID (api-server.md).
 - **Refs are the store's own business.** The store generates every ref, and only the store can
   interpret it, mapping it to a location in its backend. Outside the store, a ref is an opaque
   string. Each implementation chooses its own format.
@@ -76,7 +75,7 @@ The format belongs to each implementation. Every implementation must guarantee t
 - **Reuse after delete is allowed.** Once an object is deleted, a `Put` for the same
   `(Key, Version)` succeeds, and it may produce the same ref as before. The store keeps no record
   of deletes. Callers that must not hand out a ref twice for different content have to avoid
-  reusing `(Key, Version)` themselves (e.g. `once` uses a unique key per fetch). That is a
+  reusing `(Key, Version)` themselves (the API handler uses a unique request ID per fetch). That is a
   versioning policy, decided outside the store.
 - **Atomic.** After a `Put` returns an error (including a cancelled `ctx`, a failed read from
   `Data`, or a hash mismatch), nothing is visible.
@@ -93,12 +92,12 @@ The format belongs to each implementation. Every implementation must guarantee t
 
 | Error | Meaning | Caller behavior |
 |---|---|---|
-| `ErrExists` | `(Key, Version)` is already stored | A versioning bug or a race. The job fails with `storage_error` |
+| `ErrExists` | `(Key, Version)` is already stored | A key-reuse bug or a race. API: 409 `already_stored` |
 | `ErrNotFound` | No object for this ref (never existed, or deleted). Returned by `Get`, `Metadata` | API: 404 `blob_not_found` |
 | `ErrInvalidRef` | Not a ref this store issued | API: 404 `blob_not_found` |
-| `ErrChecksum` | The data didn't match `SHA256` | The job fails with `storage_error` |
-| `ErrTooLarge` | The medium refused the size | The job fails with `storage_error` |
-| anything else | I/O or medium failure | Retry once, then fail the job with `storage_error` |
+| `ErrChecksum` | The data didn't match `SHA256` | The request fails with `storage_error` |
+| `ErrTooLarge` | The medium refused the size | The request fails with `storage_error` |
+| anything else | I/O or medium failure | Retry once, then fail the request with `storage_error` |
 
 Check them with `errors.Is`.
 
@@ -121,3 +120,12 @@ v0.1.
 
 - Access is by ref only. No by-key lookup (`Stat(key, version)`) in v0.1. `Metadata(ref)` covers
   metadata-only reads.
+
+## Implementation Plan
+
+1. The filesystem store, with a shared conformance test suite that any later store must also pass
+   (Ref Properties, Behavior, Errors).
+
+## Open Questions
+
+None for now.

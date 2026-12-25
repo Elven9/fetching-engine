@@ -1,11 +1,11 @@
 # Component: API Server
 
-Status: reviewed (2026-12-10). Parent: [v0.1-design.md](../../v0.1-design.md).
+Status: final (2026-12-25). Parent: [v0.1-design.md](../../v0.1-design.md).
 
 ## Responsibility
 
-The engine's only entry point. It translates HTTP requests into calls on Admission, waits for
-the result, and streams stored blobs back. It holds no state of its own and makes no policy
+The engine's only entry point. It translates HTTP requests into calls on Admission and the Scheduler, waits for
+the result, and streams stored blobs back. It is the only caller of the Scheduler and the blob store. It holds no state of its own and makes no policy
 decisions.
 
 v0.1 is **synchronous only**: every fetch is one HTTP call that returns the result. There are no
@@ -58,17 +58,32 @@ Rules:
 | Field | Required | Meaning |
 |---|---|---|
 | `url` | yes | Target URL, `http` or `https` |
-| `method`, `headers`, `body`, `body_encoding` (`utf8` \| `base64`) | no | HTTP backend only. A body on a Reader-routed request is a 400 |
+| `method`, `headers`, `body`, `body_encoding` (`utf8` \| `base64`) | no | HTTP backend only. Headers or a body on a Reader-routed request is a 400. A method the profile doesn't allow is a 400 |
 | `profile` | no | Use this named profile instead of matching by host. An unknown name is a 400 `invalid_request` |
 | `mode` | no | `transient` (default) \| `stored` |
 
-The API decodes the request into a `FetchRequest`. Validation happens in Admission.
+Handler flow:
+
+1. Decode the request and check `mode` (400 `mode_not_supported`). Generate the request ID (a
+   ULID).
+2. Call `admission.Build(req)`. An error is returned as a 4xx right away (admission.md, Errors).
+3. Call `scheduler.Submit(r.Context(), task)`. `ErrQueueFull` → 429, `ErrClosed` → 503. Otherwise,
+   wait on the channel.
+4. With the final `FetchResult`:
+   - `Err{canceled}` with the client gone: write nothing.
+   - `Err{canceled}` during a drain, or `Err{shutting_down}`: 503 `shutting_down`.
+   - `stored` with `state: done`: call `blob.Put` with `Key: request_id`, `Version: 1`,
+     `ContentType` and `SHA256` from `content`, no `ExpiresAt`, and `Labels` `url`, `final_url`,
+     `backend` and `target_code`. `ErrExists` → 409 `already_stored`. Any other error is retried
+     once, then gives `state: failed` with `storage_error`. On success, fill in `blob`.
+   - Then write the 200 response.
 
 ### Response
 
 **200** whenever the engine ran the fetch, **including when the target failed**. A 200 means "the
 engine did its job", and the body says what happened. This is the full result definition for
-v0.1. Admission's `FetchResult` is the internal form of it.
+v0.1. Its internal form is the Scheduler's `FetchResult` (scheduler.md), plus the blob ref the API
+handler adds for `stored`.
 
 ```json
 {
@@ -104,7 +119,7 @@ v0.1. Admission's `FetchResult` is the internal form of it.
 | `content.encoding` | `done`, `transient` | `utf8` \| `base64` |
 | `content.data` | `done`, `transient` | The content itself |
 | `blob` | `done`, `stored` | `{"ref", "url"}`. `url` is `/v1/blobs/{ref}` |
-| `error` | `failed` | `{"class", "message"}`. Classes are in executor.md, plus `storage_error` |
+| `error` | `failed` | `{"class", "message"}`. Classes are in executor.md, plus `storage_error`. `canceled` and `shutting_down` never reach a 200 (see Handler flow) |
 
 When `state` is `failed`, `content` and `blob` are null.
 
@@ -140,7 +155,7 @@ never API errors.
 
 | HTTP | `code` | When |
 |---|---|---|
-| 400 | `invalid_request` | Malformed JSON, a bad URL or duration, a body on a Reader request |
+| 400 | `invalid_request` | Malformed JSON, a bad URL, an unknown profile, a method the profile doesn't allow, headers or a body on a Reader request, a body over the limit |
 | 400 | `mode_not_supported` | `versioned` or an unknown mode |
 | 403 | `host_forbidden` | The URL points to a private or internal address. Always forbidden in v0.1 (see admission.md) |
 | 404 | `blob_not_found` | Unknown, invalid or deleted ref |
@@ -185,3 +200,15 @@ never API errors.
   CSV targets go to the HTTP backend, everything else goes to Reader (see admission.md).
 - The Executor's per-backend deadlines (connect, headers, body read) stay. They guard against
   a target that stalls, which is separate from the caller giving up.
+
+## Implementation Plan
+
+1. Request decoding and validation, and error rendering.
+2. `POST /v1/fetch` with a fake Admission and Scheduler: every branch of the handler flow,
+   including disconnect and drain.
+3. The blob routes against the filesystem store.
+4. Graceful shutdown.
+
+## Open Questions
+
+None for now.
