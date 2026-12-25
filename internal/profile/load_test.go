@@ -396,6 +396,27 @@ func TestInvalidRespondWithFails(t *testing.T) {
 	wantErr(t, "version: 1\nprofiles:\n  ex:\n    reader: { respond_with: screenshot }\n", "profiles.ex.reader.respond_with")
 }
 
+func TestBrowserEngineWithHTMLOutputFails(t *testing.T) {
+	wantErr(t, "version: 1\nprofiles:\n  ex:\n    reader: { engine: browser, respond_with: html }\n", "profiles.ex.reader", "browser", "html")
+}
+
+func TestBrowserEngineWithHTMLOutputFailsWhenSplitAcrossDefaultsAndProfile(t *testing.T) {
+	wantErr(t, "version: 1\ndefaults:\n  reader: { respond_with: html }\nprofiles:\n  ex:\n    reader: { engine: browser }\n", "profiles.ex.reader")
+	wantErr(t, "version: 1\ndefaults:\n  reader: { engine: browser, respond_with: html }\n", "defaults.reader")
+}
+
+func TestHTMLOutputWithUnpinnedOrCurlEngineLoads(t *testing.T) {
+	for _, src := range []string{
+		"version: 1\nprofiles:\n  ex:\n    reader: { respond_with: html }\n",
+		"version: 1\nprofiles:\n  ex:\n    reader: { engine: curl, respond_with: html }\n",
+		"version: 1\nprofiles:\n  ex:\n    reader: { engine: browser, respond_with: markdown }\n",
+	} {
+		if _, err := Parse([]byte(src)); err != nil {
+			t.Errorf("Parse(%q) = %v, want nil", src, err)
+		}
+	}
+}
+
 func TestNonRetryableClassInRetryOnFails(t *testing.T) {
 	for _, c := range []string{"canceled", "internal", "target_forbidden", "body_too_large", "reader_contract"} {
 		wantErr(t, "version: 1\nprofiles:\n  ex:\n    retry: { on: [backend_unavailable, "+c+"] }\n", "profiles.ex.retry.on[1]", "retrying it can't help")
