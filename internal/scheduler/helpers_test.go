@@ -1,9 +1,13 @@
 package scheduler_test
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -25,19 +29,27 @@ type env struct {
 	clk *schedtest.Clock
 	st  *schedtest.Starter
 	obs *recObserver
+	buf *syncBuffer // the Scheduler's log, JSON lines
 	s   scheduler.Scheduler
 }
 
-// newEnv returns a Scheduler with a recording Observer.
+// newEnv returns a Scheduler with a recording Observer and a logger at info level.
 func newEnv(t *testing.T, mods ...func(*profile.Engine)) *env {
+	t.Helper()
+	return newEnvLevel(t, slog.LevelInfo, mods...)
+}
+
+// newEnvLevel is newEnv with a logger at level.
+func newEnvLevel(t *testing.T, level slog.Level, mods ...func(*profile.Engine)) *env {
 	t.Helper()
 	eng := profile.BuiltinEngine()
 	for _, m := range mods {
 		m(&eng)
 	}
 	clk, st := schedtest.NewClock(), schedtest.NewStarter()
-	obs := &recObserver{}
-	e := &env{t: t, clk: clk, st: st, obs: obs, s: scheduler.New(eng, st, clk, obs)}
+	obs, buf := &recObserver{}, &syncBuffer{}
+	log := slog.New(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: level}))
+	e := &env{t: t, clk: clk, st: st, obs: obs, buf: buf, s: scheduler.New(eng, st, clk, obs, log)}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -95,6 +107,40 @@ func (e *env) wantEvents(want ...string) {
 	if got := e.obs.Events(); !slices.Equal(got, want) {
 		e.t.Fatalf("observer calls:\n  %s\nwant:\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
 	}
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// logs returns the Scheduler's log lines with message msg, decoded.
+func (e *env) logs(msg string) []map[string]any {
+	e.t.Helper()
+	var out []map[string]any
+	sc := bufio.NewScanner(strings.NewReader(e.buf.String()))
+	for sc.Scan() {
+		var m map[string]any
+		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
+			e.t.Fatalf("log line %q: %v", sc.Text(), err)
+		}
+		if m["msg"] == msg {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // prof is the built-in default profile with pacing out of the way and a known retry policy.

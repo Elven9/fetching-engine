@@ -14,7 +14,7 @@ import (
 
 func TestNilObserverAndLoggerAreAllowed(t *testing.T) {
 	clk, st := schedtest.NewClock(), schedtest.NewStarter()
-	s := scheduler.New(profile.BuiltinEngine(), st, clk, nil)
+	s := scheduler.New(profile.BuiltinEngine(), st, clk, nil, nil)
 	ch, err := s.Submit(context.Background(), task("a", "k", executor.CostHTTP, prof()))
 	if err != nil {
 		t.Fatalf("Submit: %v", err)

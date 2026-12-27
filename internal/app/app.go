@@ -178,7 +178,7 @@ func build(cfg Config, log *slog.Logger) (*components, error) {
 		},
 		Identity: ids,
 	}
-	sched := scheduler.New(pcfg.Engine, x, scheduler.RealClock(), nil)
+	sched := scheduler.New(pcfg.Engine, x, scheduler.RealClock(), nil, nil)
 	srv := api.New(api.Config{
 		Admission: admission.New(pcfg),
 		Scheduler: sched,
