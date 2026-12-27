@@ -1,1 +1,4 @@
 /server
+
+# Build caches
+.cache/
