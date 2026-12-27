@@ -1,7 +1,9 @@
-// Package app wires the v0.1 server together (v0.1-design.md, Architecture): it reads the
-// profile file and the secrets file once, resolves identities, builds the backends, the
-// Executor, the Scheduler, Admission, the blob store and the API server, serves until its
-// context ends, and then shuts everything down in order.
+// Package app wires the server together (v0.1-design.md, Architecture): it reads the profile
+// file and the secrets file once, resolves identities, builds the backends, the Executor, the
+// Scheduler, Admission, the blob store, the metrics and the API server, serves the API and the
+// ops listener (metrics.md, Ops Listener) until its context ends, and then shuts everything
+// down in order. Each component logs on its own logger with a "component" field (logging.md,
+// Standard Fields).
 package app
 
 import (
@@ -12,6 +14,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
+	"sync/atomic"
 	"time"
 
 	"github.com/Elven9/fetch-engine/internal/admission"
@@ -20,6 +24,8 @@ import (
 	"github.com/Elven9/fetch-engine/internal/executor"
 	"github.com/Elven9/fetch-engine/internal/executor/httpbackend"
 	"github.com/Elven9/fetch-engine/internal/executor/reader"
+	"github.com/Elven9/fetch-engine/internal/metrics"
+	"github.com/Elven9/fetch-engine/internal/ops"
 	"github.com/Elven9/fetch-engine/internal/profile"
 	"github.com/Elven9/fetch-engine/internal/scheduler"
 )
@@ -31,25 +37,32 @@ const (
 	// DefaultOpsListen is the default address of the ops listener (/metrics, /healthz):
 	// localhost only (metrics.md, Ops Listener).
 	DefaultOpsListen = "127.0.0.1:9464"
+	// OpsListenOff as the ops listen address disables the ops listener.
+	OpsListenOff = "off"
 	// DefaultDrainTimeout bounds how long in-flight requests may finish during shutdown.
 	DefaultDrainTimeout = 30 * time.Second
 	// schedulerCloseTimeout bounds the wait for running attempts after the API drain.
 	schedulerCloseTimeout = 5 * time.Second
+	// opsReadHeaderTimeout matches the API server's ReadHeaderTimeout.
+	opsReadHeaderTimeout = 10 * time.Second
+	// opsCloseTimeout bounds the wait for in-flight scrapes when the ops listener closes.
+	opsCloseTimeout = 5 * time.Second
 )
 
 // Config is the server's startup configuration.
 type Config struct {
 	Listen       string        // listen address; "" = DefaultListen
+	OpsListen    string        // ops listener address (/metrics, /healthz); "" = DefaultOpsListen, OpsListenOff = disabled
 	ProfileFile  string        // optional; "" = built-in defaults only (as an empty profile file)
 	SecretsFile  string        // optional; "" = no secrets (any secret:// reference fails startup)
 	ReaderURL    string        // required; base URL of the Jina Reader
 	BlobRoot     string        // required; root directory of the filesystem blob store
 	Token        string        // optional static bearer token; "" = no authentication
 	DrainTimeout time.Duration // 0 = DefaultDrainTimeout
-	Logger       *slog.Logger  // nil = discard
+	Logger       *slog.Logger  // root logger, nil = discard; each component adds its "component" field
 	LogLevel     slog.Level    // used by cmd/server to build Logger; debug enables the lease log
-	Version      string        // build version, set by cmd/server from the linker ("dev" if unset)
-	Revision     string        // build revision (git SHA), set by cmd/server ("unknown" if unset)
+	Version      string        // build version, set by cmd/server from the linker; "" = "dev"
+	Revision     string        // build revision (git SHA), set by cmd/server; "" = "unknown"
 
 	// HTTP overrides the HTTP backend's RootCAs, Dial and Resolver. Meant for tests; the zero
 	// value uses the system roots, net.Dialer and net.DefaultResolver. Hello is ignored: it
@@ -75,25 +88,37 @@ func (c Config) validate() error {
 }
 
 // Run starts the server and serves until ctx ends, then drains and shuts down. Startup
-// failures (configuration, profile file, secrets, identities, blob store, listener) are
-// returned before anything listens. ready, when not nil, is called with the listen address
-// once the server accepts connections. Run returns nil after a clean shutdown.
-func Run(ctx context.Context, cfg Config, ready func(addr net.Addr)) error {
-	log := cfg.Logger
-	if log == nil {
-		log = slog.New(slog.DiscardHandler)
+// failures (configuration, profile file, secrets, identities, blob store, either listener) are
+// returned before anything is served: both the API and the ops listener are bound before
+// either serves. ready, when not nil, is called once both accept connections, with the API
+// address and the ops address (nil when the ops listener is off). Run returns nil after a
+// clean shutdown, and an error when a listener failed while serving.
+func Run(ctx context.Context, cfg Config, ready func(addr, opsAddr net.Addr)) error {
+	root := cfg.Logger
+	if root == nil {
+		root = slog.New(slog.DiscardHandler)
 	}
+	log := root.With("component", "app")
 	if err := cfg.validate(); err != nil {
 		return fmt.Errorf("startup: %w", err)
 	}
 	if cfg.Listen == "" {
 		cfg.Listen = DefaultListen
 	}
+	if cfg.OpsListen == "" {
+		cfg.OpsListen = DefaultOpsListen
+	}
 	if cfg.DrainTimeout == 0 {
 		cfg.DrainTimeout = DefaultDrainTimeout
 	}
+	if cfg.Version == "" {
+		cfg.Version = "dev"
+	}
+	if cfg.Revision == "" {
+		cfg.Revision = "unknown"
+	}
 
-	c, err := build(cfg, log)
+	c, err := build(cfg, root)
 	if err != nil {
 		return fmt.Errorf("startup: %w", err)
 	}
@@ -103,21 +128,70 @@ func Run(ctx context.Context, cfg Config, ready func(addr net.Addr)) error {
 		c.close(log)
 		return fmt.Errorf("startup: listen: %w", err)
 	}
-	log.Info("listening", "addr", l.Addr().String(), "auth", cfg.Token != "")
-	if ready != nil {
-		ready(l.Addr())
+	var (
+		ol      net.Listener
+		opsAddr net.Addr
+		opsName = OpsListenOff
+	)
+	if cfg.OpsListen != OpsListenOff {
+		ol, err = net.Listen("tcp", cfg.OpsListen)
+		if err != nil {
+			_ = l.Close()
+			c.close(log)
+			return fmt.Errorf("startup: ops listen: %w", err)
+		}
+		opsAddr, opsName = ol.Addr(), ol.Addr().String()
 	}
 
+	// draining flips when shutdown starts, so /healthz answers 503 for the whole drain.
+	var draining atomic.Bool
+	opsLog := root.With("component", "ops")
+	opsSrv := &http.Server{
+		Handler:           ops.Handler(c.metrics.Handler(), draining.Load),
+		ReadHeaderTimeout: opsReadHeaderTimeout,
+		ErrorLog:          slog.NewLogLogger(opsLog.Handler(), slog.LevelWarn),
+	}
+
+	log.Info("listening",
+		"addr", l.Addr().String(),
+		"ops_addr", opsName,
+		"auth", cfg.Token != "",
+		"version", cfg.Version,
+		"revision", cfg.Revision,
+	)
 	served := make(chan error, 1)
 	go func() { served <- c.server.Serve(l) }()
+	opsServed := make(chan error, 1)
+	if ol != nil {
+		go func() {
+			err := opsSrv.Serve(ol)
+			if errors.Is(err, http.ErrServerClosed) {
+				err = nil
+			}
+			opsServed <- err
+		}()
+	}
+	if ready != nil {
+		ready(l.Addr(), opsAddr)
+	}
 
-	var serveErr error
+	// A listener failure while serving (API or ops) is reported as "server stopped" and shuts
+	// the server down like a cancelled context, and Run then returns the error.
+	var serveErr, opsErr error
+	apiDone, opsDone := false, false
 	select {
 	case <-ctx.Done():
-		log.Info("shutting down", "drain_timeout", cfg.DrainTimeout.String())
+		draining.Store(true)
+		log.Info("shutting down", "drain_timeout_ms", cfg.DrainTimeout.Milliseconds())
 	case serveErr = <-served:
 		// Serve only returns early on a listener failure.
+		apiDone = true
+		draining.Store(true)
 		log.Error("server stopped", "error", serveErr)
+	case opsErr = <-opsServed:
+		opsDone = true
+		draining.Store(true)
+		log.Error("server stopped", "error", fmt.Errorf("ops listener: %w", opsErr))
 	}
 
 	dctx, cancel := context.WithTimeout(context.Background(), cfg.DrainTimeout)
@@ -125,12 +199,27 @@ func Run(ctx context.Context, cfg Config, ready func(addr net.Addr)) error {
 		log.Warn("drain ended before every request finished", "error", err)
 	}
 	cancel()
-	if serveErr == nil {
+	if !apiDone {
 		serveErr = <-served
 	}
 	c.close(log)
-	if serveErr != nil {
+
+	// The ops listener closes last, so scrapes work during the whole drain.
+	if ol != nil {
+		octx, cancel := context.WithTimeout(context.Background(), opsCloseTimeout)
+		if err := opsSrv.Shutdown(octx); err != nil {
+			_ = opsSrv.Close()
+		}
+		cancel()
+		if !opsDone {
+			opsErr = <-opsServed
+		}
+	}
+	switch {
+	case serveErr != nil:
 		return fmt.Errorf("serve: %w", serveErr)
+	case opsErr != nil:
+		return fmt.Errorf("serve: ops listener: %w", opsErr)
 	}
 	log.Info("stopped")
 	return nil
@@ -140,14 +229,16 @@ func Run(ctx context.Context, cfg Config, ready func(addr net.Addr)) error {
 type components struct {
 	server    *api.Server
 	scheduler scheduler.Scheduler
+	metrics   *metrics.Metrics
 	http      *httpbackend.Backend
 	reader    *http.Transport
 }
 
-// build reads the configuration files and builds every component. Errors never contain
-// secret values: the profile and secrets loaders and the identity resolution name keys and
-// references only.
-func build(cfg Config, log *slog.Logger) (*components, error) {
+// build reads the configuration files and builds every component, each with its component
+// logger derived from root. Errors never contain secret values: the profile and secrets
+// loaders and the identity resolution name keys and references only.
+func build(cfg Config, root *slog.Logger) (*components, error) {
+	log := root.With("component", "app")
 	pcfg, err := loadProfile(cfg.ProfileFile)
 	if err != nil {
 		return nil, err
@@ -174,7 +265,7 @@ func build(cfg Config, log *slog.Logger) (*components, error) {
 	// The Reader hop is plain net/http over the internal network (executor.md, Reader adapter
 	// connection). Its own transport lets shutdown close its idle connections.
 	rt := http.DefaultTransport.(*http.Transport).Clone()
-	rb := reader.New(cfg.ReaderURL, &http.Client{Transport: rt}, nil)
+	rb := reader.New(cfg.ReaderURL, &http.Client{Transport: rt}, root.With("component", "reader"))
 
 	x := &executor.Executor{
 		Backends: map[executor.BackendKind]executor.Backend{
@@ -183,13 +274,20 @@ func build(cfg Config, log *slog.Logger) (*components, error) {
 		},
 		Identity: ids,
 	}
-	sched := scheduler.New(pcfg.Engine, x, scheduler.RealClock(), nil, nil)
+	m := metrics.New(metrics.BuildInfo{Version: cfg.Version, Revision: cfg.Revision, GoVersion: runtime.Version()})
+	m.SetLogger(root.With("component", "metrics"))
+	// The scheduler logger shares the root handler, so -log-level debug turns on its lease log.
+	sched := scheduler.New(pcfg.Engine, x, scheduler.RealClock(), m.Scheduler(), root.With("component", "scheduler"))
+	if local, ok := sched.(*scheduler.Local); ok {
+		m.GaugesFrom(local.Gauges)
+	}
 	srv := api.New(api.Config{
 		Admission: admission.New(pcfg),
 		Scheduler: sched,
 		Blobs:     store,
 		Token:     cfg.Token,
-		Logger:    log,
+		Logger:    root.With("component", "api"),
+		Observer:  m.API(),
 	})
 	log.Info("configuration loaded",
 		"profile_file", cfg.ProfileFile,
@@ -201,7 +299,7 @@ func build(cfg Config, log *slog.Logger) (*components, error) {
 		"reader_url", cfg.ReaderURL,
 		"blob_root", cfg.BlobRoot,
 	)
-	return &components{server: srv, scheduler: sched, http: hb, reader: rt}, nil
+	return &components{server: srv, scheduler: sched, metrics: m, http: hb, reader: rt}, nil
 }
 
 // loadProfile reads the profile file, or gives the built-in defaults when path is "".

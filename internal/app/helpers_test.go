@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,6 +82,7 @@ func baseConfig(t *testing.T) Config {
 	t.Helper()
 	return Config{
 		Listen:       "127.0.0.1:0",
+		OpsListen:    "127.0.0.1:0",
 		ReaderURL:    newReader(t, "# Hello\n"),
 		BlobRoot:     t.TempDir(),
 		DrainTimeout: 2 * time.Second,
@@ -88,29 +91,39 @@ func baseConfig(t *testing.T) Config {
 
 // running is a server started by Run in the background.
 type running struct {
-	base string
-	addr net.Addr
-	stop context.CancelFunc
-	done chan error
+	base    string
+	addr    net.Addr
+	opsBase string   // "" when the ops listener is off
+	opsAddr net.Addr // nil when the ops listener is off
+	stop    context.CancelFunc
+	done    chan struct{} // closed when Run has returned; err is then set
+	err     error
 }
 
 // start runs the server and waits until it listens. The server is stopped at cleanup.
 func start(t *testing.T, cfg Config) *running {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	ready := make(chan net.Addr, 1)
-	r := &running{stop: cancel, done: make(chan error, 1)}
-	go func() { r.done <- Run(ctx, cfg, func(a net.Addr) { ready <- a }) }()
+	ready := make(chan [2]net.Addr, 1)
+	r := &running{stop: cancel, done: make(chan struct{})}
+	go func() {
+		r.err = Run(ctx, cfg, func(a, o net.Addr) { ready <- [2]net.Addr{a, o} })
+		close(r.done)
+	}()
 	select {
-	case r.addr = <-ready:
-	case err := <-r.done:
+	case a := <-ready:
+		r.addr, r.opsAddr = a[0], a[1]
+	case <-r.done:
 		cancel()
-		t.Fatalf("Run failed at startup: %v", err)
+		t.Fatalf("Run failed at startup: %v", r.err)
 	case <-time.After(10 * time.Second):
 		cancel()
 		t.Fatal("server did not become ready")
 	}
 	r.base = "http://" + r.addr.String()
+	if r.opsAddr != nil {
+		r.opsBase = "http://" + r.opsAddr.String()
+	}
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -122,13 +135,94 @@ func start(t *testing.T, cfg Config) *running {
 	return r
 }
 
+// wait waits for Run to return after stop and gives its result.
+func (r *running) wait(t *testing.T) error {
+	t.Helper()
+	select {
+	case <-r.done:
+		return r.err
+	case <-time.After(15 * time.Second):
+		t.Fatal("Run did not return")
+		return nil
+	}
+}
+
+// getOps sends a GET to path on the ops listener.
+func (r *running) getOps(t *testing.T, path string) (int, []byte) {
+	t.Helper()
+	if r.opsBase == "" {
+		t.Fatal("ops listener is off")
+	}
+	req, err := http.NewRequest(http.MethodGet, r.opsBase+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return do(t, req)
+}
+
+// logBuffer collects JSON log output; it is safe for concurrent writes.
+type logBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// lines decodes every log line.
+func (l *logBuffer) lines(t *testing.T) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for line := range strings.SplitSeq(strings.TrimSpace(l.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("log line %q is not JSON: %v", line, err)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// find returns the first log line with msg, or fails the test.
+func (l *logBuffer) find(t *testing.T, msg string) map[string]any {
+	t.Helper()
+	for _, m := range l.lines(t) {
+		if m["msg"] == msg {
+			return m
+		}
+	}
+	t.Fatalf("no %q log line in:\n%s", msg, l.String())
+	return nil
+}
+
+// captureLogs sets cfg.Logger to a JSON logger at level writing to the returned buffer, as
+// cmd/server builds it.
+func captureLogs(cfg *Config, level slog.Level) *logBuffer {
+	buf := &logBuffer{}
+	cfg.Logger = slog.New(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: level}))
+	cfg.LogLevel = level
+	return buf
+}
+
 // startFails runs the server with cfg and returns its startup error. The server must not
 // become ready.
 func startFails(t *testing.T, cfg Config) error {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	err := Run(ctx, cfg, func(a net.Addr) { t.Errorf("server became ready on %s", a) })
+	err := Run(ctx, cfg, func(a, _ net.Addr) { t.Errorf("server became ready on %s", a) })
 	if err == nil {
 		t.Fatal("Run succeeded, want a startup error")
 	}

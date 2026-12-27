@@ -44,6 +44,7 @@ func ConfigFromArgs(args []string, getenv func(string) string, out io.Writer) (C
 	fs := flag.NewFlagSet("fetch-engine", flag.ContinueOnError)
 	fs.SetOutput(out)
 	fs.StringVar(&cfg.Listen, "listen", env(EnvListen, DefaultListen), "listen address (env "+EnvListen+")")
+	fs.StringVar(&cfg.OpsListen, "ops-listen", env(EnvOpsListen, DefaultOpsListen), "ops listener address (/metrics, /healthz), \""+OpsListenOff+"\" disables it (env "+EnvOpsListen+")")
 	fs.StringVar(&cfg.ProfileFile, "profile-file", env(EnvProfileFile, ""), "profile file (YAML); empty = built-in defaults (env "+EnvProfileFile+")")
 	fs.StringVar(&cfg.SecretsFile, "secrets-file", env(EnvSecretsFile, ""), "secrets file (key=value lines); empty = none (env "+EnvSecretsFile+")")
 	fs.StringVar(&cfg.ReaderURL, "reader-url", env(EnvReaderURL, ""), "Jina Reader base URL, required (env "+EnvReaderURL+")")
