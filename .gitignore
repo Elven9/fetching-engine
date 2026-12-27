@@ -2,3 +2,8 @@
 
 # Build caches
 .cache/
+
+# Local deploy files
+deploy/.env
+deploy/blobs/
+deploy/secrets/
