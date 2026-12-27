@@ -1,0 +1,51 @@
+services:
+  fetch-engine:
+    image: fetch-engine:${FETCH_ENGINE_VERSION:?set FETCH_ENGINE_VERSION in .env}
+    build:                            # docker compose build: local image, amd64
+      context: ..
+      platforms: [linux/amd64]
+      args:
+        VERSION: ${FETCH_ENGINE_VERSION}
+        REVISION: ${FETCH_ENGINE_REVISION:-unknown}
+    restart: unless-stopped
+    stop_grace_period: 45s            # > FETCH_ENGINE_DRAIN_TIMEOUT (30s) + scheduler close
+    depends_on: [reader]
+    networks: [fetch]
+    environment:
+      FETCH_ENGINE_READER_URL: http://reader:8081
+      FETCH_ENGINE_PROFILE_FILE: /etc/fetch-engine/profiles.yaml
+      FETCH_ENGINE_SECRETS_FILE: /run/secrets/fetch-engine.env
+      FETCH_ENGINE_LOG_LEVEL: ${FETCH_ENGINE_LOG_LEVEL:-info}
+      FETCH_ENGINE_TOKEN: ${FETCH_ENGINE_TOKEN:-}
+    volumes:
+      - ./profiles.yaml:/etc/fetch-engine/profiles.yaml:ro
+      - ./blobs:/var/lib/fetch-engine/blobs
+    secrets:
+      - source: fetch-engine-secrets
+        target: fetch-engine.env
+    ports:
+      - "${API_PUBLISH_ADDR:-127.0.0.1}:8080:8080"   # API
+      - "${OPS_PUBLISH_ADDR:-0.0.0.0}:9464:9464"     # ops: /metrics, /healthz, for a remote Prometheus
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "5" }
+
+  reader:
+    image: ${READER_IMAGE:-fetching-engine-jina-reader:a9c8d46}   # built by scripts/build-reader-image.sh
+    pull_policy: missing              # local image; never pulled when present
+    restart: unless-stopped
+    init: true                        # reap Chrome / soffice children
+    networks: [fetch]
+    deploy:
+      resources:
+        limits: { memory: 4g, cpus: "2" }
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "5" }
+
+secrets:
+  fetch-engine-secrets:
+    file: ./secrets/fetch-engine.env
+
+networks:
+  fetch: { driver: bridge }

@@ -46,6 +46,12 @@ listener at `FETCH_ENGINE_OPS_LISTEN` (default `127.0.0.1:9464`; an empty or wil
 means `127.0.0.1`) with a 2s timeout. It exits 0 on 200 and 1 otherwise, including when the
 variable is `off`. It reads no other configuration.
 
+## Deploy
+
+The engine ships as a distroless linux/amd64 image (`Dockerfile`) and runs next to a locally
+built Jina Reader image as one Docker Compose project. See [deploy/README.md](deploy/README.md)
+for first-time setup, upgrades, ports, the Reader image build and the Prometheus scrape config.
+
 ## Checks
 
 ```sh

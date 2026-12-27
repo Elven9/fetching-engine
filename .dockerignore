@@ -1,0 +1,17 @@
+# Only the Go sources are needed to build the image.
+.git
+.github
+.pi/
+.cache/
+doc/
+deploy/
+/server
+*.test
+blobs/
+**/blobs/
+.env
+**/.env
+secrets/
+**/secrets/
+*.secrets
+*.env
