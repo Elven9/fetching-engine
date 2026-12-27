@@ -185,7 +185,7 @@ func TestCancellingTheContextShutsTheServerDownGracefully(t *testing.T) {
 	defer cancel()
 	ready := make(chan net.Addr, 1)
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, cfg, func(a net.Addr) { ready <- a }) }()
+	go func() { done <- Run(ctx, cfg, func(a, _ net.Addr) { ready <- a }) }()
 	var addr net.Addr
 	select {
 	case addr = <-ready:
