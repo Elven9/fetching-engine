@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -16,6 +17,9 @@ import (
 
 func main() {
 	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "healthcheck" {
+		os.Exit(healthcheck(os.Getenv, &http.Client{Timeout: healthcheckTimeout}, os.Stderr))
+	}
 	if isVersionFlag(args) {
 		printVersion(os.Stdout)
 		return

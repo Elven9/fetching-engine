@@ -18,6 +18,7 @@ const (
 	EnvDrainTimeout = "FETCH_ENGINE_DRAIN_TIMEOUT"
 	EnvToken        = "FETCH_ENGINE_TOKEN"
 	EnvLogLevel     = "FETCH_ENGINE_LOG_LEVEL"
+	EnvOpsListen    = "FETCH_ENGINE_OPS_LISTEN"
 )
 
 // ConfigFromArgs builds a Config from command-line flags, falling back to environment

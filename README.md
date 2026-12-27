@@ -41,6 +41,11 @@ Release builds set the version and revision with the linker:
 go build -ldflags "-X main.version=0.2.0 -X main.revision=$(git rev-parse HEAD)" ./cmd/server
 ```
 
+`fetch-engine healthcheck` (used by the container healthcheck) GETs `/healthz` on the ops
+listener at `FETCH_ENGINE_OPS_LISTEN` (default `127.0.0.1:9464`; an empty or wildcard host
+means `127.0.0.1`) with a 2s timeout. It exits 0 on 200 and 1 otherwise, including when the
+variable is `off`. It reads no other configuration.
+
 ## Checks
 
 ```sh

@@ -28,6 +28,9 @@ const (
 	// DefaultListen is the default listen address: localhost only (api-server.md,
 	// Authentication).
 	DefaultListen = "127.0.0.1:8080"
+	// DefaultOpsListen is the default address of the ops listener (/metrics, /healthz):
+	// localhost only (metrics.md, Ops Listener).
+	DefaultOpsListen = "127.0.0.1:9464"
 	// DefaultDrainTimeout bounds how long in-flight requests may finish during shutdown.
 	DefaultDrainTimeout = 30 * time.Second
 	// schedulerCloseTimeout bounds the wait for running attempts after the API drain.
