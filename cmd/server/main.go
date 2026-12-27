@@ -30,18 +30,20 @@ func main() {
 	}
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
 	slog.SetDefault(logger)
+	// The lines main writes itself belong to the app component (logging.md, Standard Fields).
+	appLog := logger.With("component", "app")
 	if err != nil {
-		logger.Error("invalid configuration", "error", err)
+		appLog.Error("invalid configuration", "error", err)
 		os.Exit(1)
 	}
-	cfg.Logger = logger
+	cfg.Logger = logger // Run adds each component's "component" field
 	cfg.Version, cfg.Revision = version, revision
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err = app.Run(ctx, cfg, nil)
 	stop()
 	if err != nil {
-		logger.Error("server failed", "error", err)
+		appLog.Error("server failed", "error", err)
 		os.Exit(1)
 	}
 }
