@@ -29,11 +29,13 @@ type entry struct {
 	out       chan FetchResult
 	key       *keyState
 	state     entryState
-	submitted time.Time
-	started   bool      // had a first start (wait-time metric)
-	headSince time.Time // when it became the head of its key queue
-	guarded   bool      // turned the starvation guard on
-	due       time.Time // delayed: when it goes back to its key queue
+	queuedAt  time.Time // when it entered its key queue for the current attempt
+	attempts  int       // attempts started
+	queueWait time.Duration
+	lastWait  time.Duration // queue time of the current (or last) attempt
+	headSince time.Time     // when it became the head of its key queue
+	guarded   bool          // turned the starvation guard on
+	due       time.Time     // delayed: when it goes back to its key queue
 	seq       uint64
 	heapIdx   int
 	stopWatch func() bool
@@ -56,6 +58,7 @@ type Local struct {
 	cfg   profile.Engine
 	x     Starter
 	clock Clock
+	obs   Observer
 
 	mu         sync.Mutex
 	keys       map[string]*keyState
@@ -75,7 +78,7 @@ type Local struct {
 	timerAt   time.Time
 	timerStop chan struct{}
 
-	m counters
+	inflight map[executor.CostClass]int // leases held per cost class
 
 	// processed counts finished asynchronous events (timer wake-ups, attempt results). Tests
 	// use it to wait until the Scheduler has caught up.
@@ -85,20 +88,21 @@ type Local struct {
 var _ Scheduler = (*Local)(nil)
 
 // New returns a Scheduler with the engine's queue and pool settings. Its dynamic type is *Local,
-// which also offers Metrics.
-func New(cfg profile.Engine, x Starter, clock Clock) Scheduler {
+// which also offers Gauges. obs receives its events (nil = NopObserver).
+func New(cfg profile.Engine, x Starter, clock Clock, obs Observer) Scheduler {
+	if obs == nil {
+		obs = NopObserver{}
+	}
 	return &Local{
 		cfg:        cfg,
 		x:          x,
 		clock:      clock,
+		obs:        obs,
 		keys:       map[string]*keyState{},
 		httpPool:   newPool(cfg.Pools.HTTP.MaxInflight),
 		readerPool: newPool(cfg.Pools.Reader.Capacity),
 		idle:       make(chan struct{}),
-		m: counters{
-			inflight: map[executor.CostClass]int{},
-			retries:  map[string]map[string]int64{},
-		},
+		inflight:   map[executor.CostClass]int{},
 	}
 }
 
@@ -119,8 +123,11 @@ type effects struct {
 	deliveries []delivery
 }
 
+// deliver finishes e with r, filling in the attempts and queue time of e.
 func (fx *effects) deliver(e *entry, r FetchResult) {
 	e.state = stDone
+	r.Attempts = e.attempts
+	r.QueueWait = e.queueWait
 	fx.deliveries = append(fx.deliveries, delivery{e.out, r})
 }
 
@@ -149,7 +156,7 @@ func (s *Local) Submit(ctx context.Context, t executor.Task) (<-chan FetchResult
 		s.mu.Unlock()
 		return nil, &QueueFullError{RetryAfter: ra}
 	}
-	e := &entry{ctx: ctx, task: t, out: out, key: k, submitted: now, heapIdx: -1}
+	e := &entry{ctx: ctx, task: t, out: out, key: k, heapIdx: -1}
 	s.enqueueLocked(e, now)
 	s.total++
 	s.watchLocked(e)
@@ -214,6 +221,7 @@ func (s *Local) keyLocked(t executor.Task, now time.Time) *keyState {
 func (s *Local) enqueueLocked(e *entry, now time.Time) {
 	k := e.key
 	e.state = stQueued
+	e.queuedAt = now
 	k.queue = append(k.queue, e)
 	if len(k.queue) == 1 {
 		e.headSince = now
@@ -310,7 +318,7 @@ func (s *Local) guardLocked(now time.Time) bool {
 		}
 		if p, w := s.poolFor(e.task.Cost); !p.fits(w) && !e.guarded {
 			e.guarded = true
-			s.m.starvationGuards++
+			s.obs.StarvationGuard()
 		}
 		return true
 	}
@@ -360,7 +368,7 @@ func (s *Local) startLocked(e *entry, p *pool, w int, now time.Time, fx *effects
 	k.inflight++
 	k.active++
 	p.acquire(w)
-	s.m.inflight[e.task.Cost]++
+	s.inflight[e.task.Cost]++
 	k.queue[0] = nil
 	k.queue = k.queue[1:]
 	if len(k.queue) > 0 {
@@ -370,10 +378,11 @@ func (s *Local) startLocked(e *entry, p *pool, w int, now time.Time, fx *effects
 	s.running++
 	s.unwatch(e)
 	e.state = stRunning
-	if !e.started {
-		e.started = true
-		s.m.wait(now.Sub(e.submitted))
-	}
+	waited := now.Sub(e.queuedAt)
+	e.attempts++
+	e.queueWait += waited
+	e.lastWait = waited
+	s.obs.Started(e.task, waited)
 	l := &lease{s: s, key: k, pool: p, w: w, cost: e.task.Cost, done: make(chan struct{})}
 	fx.launches = append(fx.launches, launch{e: e, task: e.task, l: l})
 }
@@ -513,11 +522,12 @@ func (s *Local) onResult(e *entry, t executor.Task, res executor.AttemptResult) 
 func (s *Local) decideLocked(e *entry, t executor.Task, res executor.AttemptResult, now time.Time, fx *effects) {
 	r := t.Profile.Retry
 	k := e.key
+	s.obs.AttemptFinished(t, res)
 	// Step 3 runs first so a 429/503 pauses the key whatever happens to this task.
 	if d := pauseFor(r, res); d > 0 {
 		if until := now.Add(d); until.After(k.pausedUntil) {
 			k.pausedUntil = until
-			s.m.pauses++
+			s.obs.Paused(t, d)
 		}
 	}
 	// Step 1.
@@ -539,15 +549,16 @@ func (s *Local) decideLocked(e *entry, t executor.Task, res executor.AttemptResu
 	slog.Debug("scheduler: retrying attempt", "request_id", t.RequestID, "attempt", t.Attempt,
 		"pacing_key", k.name, "reason", reason)
 	// Steps 5 and 6.
+	delay := retryDelay(r, t.Attempt, res.RetryAfter)
 	e.task = t.Next()
 	e.state = stDelayed
-	e.due = now.Add(retryDelay(r, t.Attempt, res.RetryAfter))
+	e.due = now.Add(delay)
+	s.obs.Retried(t, reason, delay)
 	s.seq++
 	e.seq = s.seq
 	heap.Push(&s.delayed, e)
 	k.delayed++
 	s.total++
-	s.m.retry(k.name, reason)
 	s.watchLocked(e)
 }
 
@@ -582,7 +593,7 @@ func (l *lease) Release() {
 	close(l.done)
 	l.key.inflight--
 	l.pool.release(l.w)
-	s.m.inflight[l.cost]--
+	s.inflight[l.cost]--
 	s.stepLocked(s.clock.Now(), &fx)
 	s.mu.Unlock()
 	s.apply(&fx)
