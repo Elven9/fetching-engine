@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.2.0](https://github.com/Elven9/fetching-engine/compare/v0.1.0...v0.2.0) (2026-12-27)
+
+
+### Features
+
+* **api:** add Observer and per-request fetch summary logging ([a034d3c](https://github.com/Elven9/fetching-engine/commit/a034d3cb5a446915b24abd33c3e88a6d86a14262))
+* **app:** wire metrics, component loggers and the ops listener ([ac25782](https://github.com/Elven9/fetching-engine/commit/ac25782b309c1bc32298167935e4f58dd151d282))
+* **deploy:** add Compose deployment for engine and Reader ([65a948b](https://github.com/Elven9/fetching-engine/commit/65a948bf6dbf4b66c3a823aee0d8d42e8e1909b4))
+* **metrics:** add Prometheus metrics package and observers ([9d0b78c](https://github.com/Elven9/fetching-engine/commit/9d0b78c2bcdc23a47a04c3bcb91b0d9b3dbb8791))
+* **ops:** add ops handler for /metrics and /healthz ([0e44f3b](https://github.com/Elven9/fetching-engine/commit/0e44f3b58e4bb1036ec1cd8cfd6b647d273e2806))
+* **reader:** inject logger and redact the advisory warning line ([d9fbac5](https://github.com/Elven9/fetching-engine/commit/d9fbac56ba04ea03bfdfa81b59fd01ad4d46c692))
+* **redact:** add host and path redaction for target URLs ([baf9aa7](https://github.com/Elven9/fetching-engine/commit/baf9aa76f2cdd9116f2550526db287c20020786c))
+* **scheduler:** add Attempts and QueueWait to FetchResult ([4aecc25](https://github.com/Elven9/fetching-engine/commit/4aecc25e47e0c77f3caad63e2ef8916a187804ed))
+* **scheduler:** log v0.2 scheduler events on an injected logger ([68aca3a](https://github.com/Elven9/fetching-engine/commit/68aca3a608ae3e033c1658e447d10e625e032594))
+* **scheduler:** report events to an Observer and expose Gauges ([65729ba](https://github.com/Elven9/fetching-engine/commit/65729ba83d0b5947d99f478d61127873477099a7))
+* **server:** add -version and linker-set build info ([edab295](https://github.com/Elven9/fetching-engine/commit/edab2953ab0275e5f87018bc8f67bf58373e76b4))
+* **server:** add healthcheck subcommand ([3485bf3](https://github.com/Elven9/fetching-engine/commit/3485bf3b6fc45c6f0eba016b30e5cc450740e7c6))
+* **server:** tag main's own log lines with component=app ([4e18231](https://github.com/Elven9/fetching-engine/commit/4e18231ffec7308b3e0874480d8df13cee18ab6e))
+
 ## 0.1.0 (2026-12-26)
 
 
