@@ -61,11 +61,12 @@ func (x *Executor) attempt(ctx context.Context, t Task, lease Lease) AttemptResu
 	}
 
 	req := Request{
-		URL:      t.URL,
-		Method:   t.Method,
-		Header:   t.Header.Clone(),
-		Body:     t.Body,
-		Identity: x.identity(t.Profile.Identity),
+		RequestID: t.RequestID,
+		URL:       t.URL,
+		Method:    t.Method,
+		Header:    t.Header.Clone(),
+		Body:      t.Body,
+		Identity:  x.identity(t.Profile.Identity),
 	}
 	switch t.Backend {
 	case BackendReader:

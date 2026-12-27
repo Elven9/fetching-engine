@@ -169,7 +169,7 @@ func build(cfg Config, log *slog.Logger) (*components, error) {
 	// The Reader hop is plain net/http over the internal network (executor.md, Reader adapter
 	// connection). Its own transport lets shutdown close its idle connections.
 	rt := http.DefaultTransport.(*http.Transport).Clone()
-	rb := reader.New(cfg.ReaderURL, &http.Client{Transport: rt})
+	rb := reader.New(cfg.ReaderURL, &http.Client{Transport: rt}, nil)
 
 	x := &executor.Executor{
 		Backends: map[executor.BackendKind]executor.Backend{
