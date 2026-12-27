@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"log/slog"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -15,6 +17,8 @@ import (
 	"github.com/Elven9/fetch-engine/internal/admission"
 	"github.com/Elven9/fetch-engine/internal/blob"
 	"github.com/Elven9/fetch-engine/internal/executor"
+	"github.com/Elven9/fetch-engine/internal/profile"
+	"github.com/Elven9/fetch-engine/internal/redact"
 	"github.com/Elven9/fetch-engine/internal/scheduler"
 )
 
@@ -56,23 +60,24 @@ type resultError struct {
 
 func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	// Made before decoding so that every refusal line carries it too.
+	requestID := ulid.Make().String()
 
 	in, apiErr := decodeFetchRequest(w, r)
 	if apiErr != nil {
-		writeError(w, apiErr)
+		s.refuse(w, refusal{requestID: requestID, err: apiErr})
 		return
 	}
 	m, apiErr := parseMode(in.Mode)
 	if apiErr != nil {
-		writeError(w, apiErr)
+		s.refuse(w, refusal{requestID: requestID, url: in.URL, err: apiErr})
 		return
 	}
 	body, apiErr := decodeBody(in.Body, in.BodyEncoding)
 	if apiErr != nil {
-		writeError(w, apiErr)
+		s.refuse(w, refusal{requestID: requestID, url: in.URL, err: apiErr})
 		return
 	}
-	requestID := ulid.Make().String()
 
 	task, err := s.admission.Build(admission.FetchRequest{
 		RequestID: requestID,
@@ -83,19 +88,23 @@ func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
 		Profile:   in.Profile,
 	})
 	if err != nil {
-		writeError(w, s.admissionError(requestID, err))
+		s.refuse(w, refusal{requestID: requestID, url: in.URL, err: s.admissionError(requestID, err)})
 		return
 	}
 
+	sum := fetchSummary{requestID: requestID, url: in.URL, mode: m, task: task, start: time.Now()}
 	results, err := s.scheduler.Submit(ctx, task)
 	if err != nil {
-		s.writeSubmitError(w, requestID, err)
+		s.refuse(w, s.submitRefusal(w, sum, err))
 		return
 	}
+	s.obs.Admitted(AdmissionOutcome{Result: AdmissionAccepted, Backend: task.Backend, Cost: task.Cost})
+
 	res, ok := <-results
 	if !ok {
 		s.log.Error("scheduler closed the result channel without a result", "request_id", requestID)
 		writeError(w, errInternal())
+		s.finish(sum, http.StatusInternalServerError, asFailed(scheduler.FetchResult{}, executor.ClassInternal, "no result"))
 		return
 	}
 
@@ -103,20 +112,22 @@ func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
 		switch res.Err.Class {
 		case executor.ClassShuttingDown:
 			writeError(w, errShuttingDown())
+			s.finish(sum, http.StatusServiceUnavailable, res)
 			return
 		case executor.ClassCanceled:
-			s.abandon(w, requestID)
+			s.abandon(w, sum, res)
 			return
 		}
 	}
 	// The caller is gone or the drain cancelled the request: nothing is stored.
 	if ctx.Err() != nil {
-		s.abandon(w, requestID)
+		s.abandon(w, sum, res)
 		return
 	}
 	if res.State == scheduler.StateDone && res.Content == nil {
 		s.log.Error("done result without content", "request_id", requestID)
 		writeError(w, errInternal())
+		s.finish(sum, http.StatusInternalServerError, asFailed(res, executor.ClassInternal, "done result without content"))
 		return
 	}
 
@@ -126,41 +137,173 @@ func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, blob.ErrExists):
 			writeError(w, &apiError{status: http.StatusConflict, code: codeAlreadyStored, msg: "the blob store already holds this object"})
+			s.finish(sum, http.StatusConflict, asFailed(res, executor.ClassStorageError, err.Error()))
 			return
 		case err != nil && ctx.Err() != nil:
-			s.abandon(w, requestID)
+			s.abandon(w, sum, res)
 			return
 		case err != nil:
-			s.log.Error("blob put failed", "request_id", requestID, "err", err)
-			res = scheduler.FetchResult{
-				RequestID: res.RequestID,
-				State:     scheduler.StateFailed,
-				Flags:     res.Flags,
-				Backend:   res.Backend,
-				Target:    res.Target,
-				Err:       executor.NewError(executor.ClassStorageError, err.Error()),
-			}
+			s.log.Error("blob put failed", "request_id", requestID, "error", err)
+			res = asFailed(res, executor.ClassStorageError, err.Error())
 		}
 	}
 
 	writeJSON(w, http.StatusOK, buildResponse(requestID, m, res, ref))
+	s.finish(sum, http.StatusOK, res)
+}
+
+// asFailed returns res as a failed result of class c, keeping its flags, backend, target and
+// attempt facts.
+func asFailed(res scheduler.FetchResult, c executor.Class, msg string) scheduler.FetchResult {
+	res.State = scheduler.StateFailed
+	res.FinalURL = ""
+	res.Content = nil
+	res.Err = executor.NewError(c, msg)
+	return res
 }
 
 // abandon handles a request whose context ended: during a drain it is a 503, otherwise the
 // client is gone and nothing is written.
-func (s *Server) abandon(w http.ResponseWriter, requestID string) {
+func (s *Server) abandon(w http.ResponseWriter, sum fetchSummary, res scheduler.FetchResult) {
 	if s.drainCancelled() {
-		s.log.Info("request cancelled by drain", "request_id", requestID)
 		writeError(w, errShuttingDown())
+		s.finish(sum, http.StatusServiceUnavailable, asFailed(res, executor.ClassShuttingDown, "the server is shutting down"))
 		return
 	}
-	s.log.Info("client gone", "request_id", requestID)
+	s.finish(sum, StatusClientGone, asFailed(res, executor.ClassCanceled, "client gone"))
+}
+
+// fetchSummary is what the handler knows about an accepted request besides its result.
+type fetchSummary struct {
+	requestID string
+	url       string // as requested
+	mode      mode
+	task      executor.Task
+	start     time.Time // just before Submit
+}
+
+// finish reports the final result of an accepted request, as the caller saw it with status,
+// to the observer and as the request summary line (logging.md, Request Summary Line).
+func (s *Server) finish(sum fetchSummary, status int, res scheduler.FetchResult) {
+	name := profile.DefaultName
+	if sum.task.Profile != nil {
+		name = sum.task.Profile.Name
+	}
+	o := FetchOutcome{
+		Profile:   name,
+		Backend:   sum.task.Backend,
+		Cost:      sum.task.Cost,
+		State:     res.State,
+		Reason:    reasonOf(res),
+		Flags:     res.Flags,
+		Attempts:  res.Attempts,
+		QueueWait: res.QueueWait,
+		Duration:  time.Since(sum.start),
+	}
+	s.obs.FetchFinished(o)
+
+	host, path := redact.Target(sum.url)
+	attrs := []slog.Attr{
+		slog.String("request_id", sum.requestID),
+		slog.String("host", host),
+		slog.String("path", path),
+		slog.String("method", sum.task.Method),
+		slog.String("mode", string(sum.mode)),
+		slog.String("profile", o.Profile),
+		slog.String("backend", string(o.Backend)),
+		slog.String("cost", string(o.Cost)),
+		slog.Int("status", status),
+		slog.String("state", string(o.State)),
+		slog.String("reason", o.Reason),
+	}
+	if len(o.Flags) > 0 {
+		flags := make([]string, len(o.Flags))
+		for i, f := range o.Flags {
+			flags[i] = string(f)
+		}
+		attrs = append(attrs, slog.Any("flags", flags))
+	}
+	attrs = append(attrs,
+		slog.String("target_class", string(res.Target.Class)),
+		slog.Int("target_code", res.Target.Code),
+		slog.Int("attempts", o.Attempts),
+		slog.Int64("queue_wait_ms", o.QueueWait.Milliseconds()),
+		slog.Int64("duration_ms", o.Duration.Milliseconds()),
+	)
+	if res.State == scheduler.StateDone && res.Content != nil {
+		attrs = append(attrs, slog.Int64("bytes", res.Content.Size))
+	}
+	s.log.LogAttrs(context.Background(), slog.LevelInfo, "fetch finished", attrs...)
+}
+
+// reasonOf is the result's reason label: ok or target_error when done, else the error class.
+func reasonOf(res scheduler.FetchResult) string {
+	if res.State == scheduler.StateDone {
+		if slices.Contains(res.Flags, scheduler.FlagTargetError) {
+			return "target_error"
+		}
+		return "ok"
+	}
+	if res.Err != nil {
+		return string(res.Err.Class)
+	}
+	return string(executor.ClassInternal)
+}
+
+// refusal is a fetch request refused before it was accepted.
+type refusal struct {
+	requestID  string // "" when refused before one was assigned
+	url        string // the requested URL; "" when the body did not decode
+	err        *apiError
+	outcome    AdmissionOutcome // Backend and Cost when Admission built a task
+	retryAfter time.Duration    // queue_full only
+}
+
+// refusalResults maps the error codes of refusals to admission results. An internal error is
+// not a refusal: it is logged where it happened and not counted at the door.
+var refusalResults = map[string]AdmissionResult{
+	codeInvalidRequest:   AdmissionInvalidRequest,
+	codeModeNotSupported: AdmissionModeNotSupported,
+	codeHostForbidden:    AdmissionHostForbidden,
+	codeQueueFull:        AdmissionQueueFull,
+	codeShuttingDown:     AdmissionShuttingDown,
+}
+
+// refuse writes rf's error, reports it to the observer and logs "fetch refused".
+func (s *Server) refuse(w http.ResponseWriter, rf refusal) {
+	writeError(w, rf.err)
+	result, ok := refusalResults[rf.err.code]
+	if !ok {
+		return
+	}
+	rf.outcome.Result = result
+	s.obs.Admitted(rf.outcome)
+
+	var attrs []slog.Attr
+	if rf.requestID != "" {
+		attrs = append(attrs, slog.String("request_id", rf.requestID))
+	}
+	attrs = append(attrs, slog.Int("status", rf.err.status), slog.String("code", rf.err.code))
+	if rf.err.field != "" {
+		attrs = append(attrs, slog.String("field", rf.err.field))
+	}
+	if rf.url != "" {
+		if host, path := redact.Target(rf.url); host != "" || path != "" {
+			attrs = append(attrs, slog.String("host", host), slog.String("path", path))
+		}
+	}
+	level := slog.LevelInfo
+	if result == AdmissionQueueFull {
+		level = slog.LevelWarn
+		attrs = append(attrs, slog.Int64("retry_after_ms", rf.retryAfter.Milliseconds()))
+	}
+	s.log.LogAttrs(context.Background(), level, "fetch refused", attrs...)
 }
 
 func (s *Server) admissionError(requestID string, err error) *apiError {
 	var ae *admission.Error
 	if !errors.As(err, &ae) {
-		s.log.Error("admission returned an unexpected error", "request_id", requestID, "err", err)
+		s.log.Error("admission returned an unexpected error", "request_id", requestID, "error", err)
 		return errInternal()
 	}
 	switch {
@@ -169,11 +312,17 @@ func (s *Server) admissionError(requestID string, err error) *apiError {
 	case errors.Is(err, admission.ErrHostForbidden):
 		return &apiError{status: http.StatusForbidden, code: codeHostForbidden, msg: ae.Error(), field: ae.Field}
 	}
-	s.log.Error("admission returned an unknown error code", "request_id", requestID, "err", err)
+	s.log.Error("admission returned an unknown error code", "request_id", requestID, "error", err)
 	return errInternal()
 }
 
-func (s *Server) writeSubmitError(w http.ResponseWriter, requestID string, err error) {
+// submitRefusal turns a Submit error into a refusal. Queue full sets Retry-After on w.
+func (s *Server) submitRefusal(w http.ResponseWriter, sum fetchSummary, err error) refusal {
+	rf := refusal{
+		requestID: sum.requestID,
+		url:       sum.url,
+		outcome:   AdmissionOutcome{Backend: sum.task.Backend, Cost: sum.task.Cost},
+	}
 	switch {
 	case errors.Is(err, scheduler.ErrQueueFull):
 		retryAfter := time.Second
@@ -182,19 +331,21 @@ func (s *Server) writeSubmitError(w http.ResponseWriter, requestID string, err e
 			retryAfter = qf.RetryAfter
 		}
 		w.Header().Set("Retry-After", strconv.FormatInt(int64(math.Ceil(retryAfter.Seconds())), 10))
-		writeError(w, &apiError{status: http.StatusTooManyRequests, code: codeQueueFull, msg: "the queue is full, retry later"})
+		rf.err = &apiError{status: http.StatusTooManyRequests, code: codeQueueFull, msg: "the queue is full, retry later"}
+		rf.retryAfter = retryAfter
 	case errors.Is(err, scheduler.ErrClosed):
-		writeError(w, errShuttingDown())
+		rf.err = errShuttingDown()
 	default:
-		s.log.Error("scheduler submit failed", "request_id", requestID, "err", err)
-		writeError(w, errInternal())
+		s.log.Error("scheduler submit failed", "request_id", sum.requestID, "error", err)
+		rf.err = errInternal()
 	}
+	return rf
 }
 
 // store writes a done result to the blob store. An error other than ErrExists is retried once.
 func (s *Server) store(ctx context.Context, requestID, url string, res scheduler.FetchResult) (string, error) {
 	put := func() (string, error) {
-		return s.blobs.Put(ctx, blob.PutRequest{
+		ref, err := s.blobs.Put(ctx, blob.PutRequest{
 			Key:         requestID,
 			Version:     1,
 			Data:        bytes.NewReader(res.Content.Data),
@@ -207,12 +358,18 @@ func (s *Server) store(ctx context.Context, requestID, url string, res scheduler
 				"target_code": strconv.Itoa(res.Target.Code),
 			},
 		})
+		var written int64
+		if err == nil {
+			written = int64(len(res.Content.Data))
+		}
+		s.obs.BlobOp(BlobPut, blobResult(err), written)
+		return ref, err
 	}
 	ref, err := put()
 	if err == nil || errors.Is(err, blob.ErrExists) || ctx.Err() != nil {
 		return ref, err
 	}
-	s.log.Warn("blob put failed, retrying once", "request_id", requestID, "err", err)
+	s.log.Warn("blob put failed, retrying once", "request_id", requestID, "error", err)
 	return put()
 }
 

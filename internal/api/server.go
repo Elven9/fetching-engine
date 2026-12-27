@@ -33,7 +33,15 @@ type Config struct {
 	Blobs     blob.Store
 	Token     string       // optional static bearer token; "" = no authentication
 	Logger    *slog.Logger // nil = discard
+	Observer  Observer     // nil = NopObserver
 }
+
+// Route patterns.
+const (
+	patternFetch    = "POST /v1/fetch"
+	patternBlob     = "GET /v1/blobs/{ref}"
+	patternBlobMeta = "GET /v1/blobs/{ref}/meta"
+)
 
 const (
 	readHeaderTimeout = 10 * time.Second
@@ -49,7 +57,9 @@ type Server struct {
 	blobs     blob.Store
 	token     string
 	log       *slog.Logger
+	obs       Observer
 
+	mux     *http.ServeMux
 	handler http.Handler
 	http    *http.Server
 
@@ -72,6 +82,10 @@ func New(cfg Config) *Server {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
+	obs := cfg.Observer
+	if obs == nil {
+		obs = NopObserver{}
+	}
 	base, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		admission:   cfg.Admission,
@@ -79,17 +93,18 @@ func New(cfg Config) *Server {
 		blobs:       cfg.Blobs,
 		token:       cfg.Token,
 		log:         logger,
+		obs:         obs,
 		base:        base,
 		cancelBase:  cancel,
 		cancelGrace: cancelGrace,
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/fetch", s.handleFetch)
-	mux.HandleFunc("GET /v1/blobs/{ref}", s.handleBlob)
-	mux.HandleFunc("GET /v1/blobs/{ref}/meta", s.handleBlobMeta)
+	s.mux = http.NewServeMux()
+	s.mux.HandleFunc(patternFetch, s.handleFetch)
+	s.mux.HandleFunc(patternBlob, s.handleBlob)
+	s.mux.HandleFunc(patternBlobMeta, s.handleBlobMeta)
 
-	s.handler = s.track(s.recover(s.auth(mux)))
+	s.handler = s.observe(s.track(s.recover(s.auth(s.mux))))
 	s.http = &http.Server{
 		Handler:           s.handler,
 		ReadHeaderTimeout: readHeaderTimeout,
@@ -99,8 +114,8 @@ func New(cfg Config) *Server {
 	return s
 }
 
-// Handler returns the server's HTTP handler, with authentication, panic recovery and drain
-// tracking applied.
+// Handler returns the server's HTTP handler, with observation, authentication, panic recovery
+// and drain tracking applied.
 func (s *Server) Handler() http.Handler { return s.handler }
 
 // Serve accepts connections on l until Shutdown is called. It returns nil after Shutdown has
@@ -215,6 +230,11 @@ func (s *Server) drainCancelled() bool { return s.base.Err() != nil }
 func (s *Server) track(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.enter() {
+			if s.routeOf(r) == RouteFetch {
+				// A fetch refused by the drain is counted at the door like one Submit refused.
+				s.refuse(w, refusal{err: errShuttingDown()})
+				return
+			}
 			writeError(w, errShuttingDown())
 			return
 		}
