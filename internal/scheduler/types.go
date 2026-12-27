@@ -80,4 +80,7 @@ type FetchResult struct {
 	FinalURL  string            // "" when failed
 	Content   *executor.Content // nil when failed
 	Err       *executor.Error   // nil when done
+
+	Attempts  int           // attempts made, ≥ 1 when an attempt started; 0 when removed before the first start
+	QueueWait time.Duration // sum of queue time over all attempts, backoff excluded
 }

@@ -80,8 +80,14 @@ func TestStarvationGuardStopsLightTasksUntilHeavyFits(t *testing.T) {
 	e.noStart()
 	finish[2]()
 	e.nextIs("l4")
-	if n := e.local().Metrics().StarvationGuards; n != 1 {
-		t.Fatalf("StarvationGuards = %d, want 1", n)
+	n := 0
+	for _, ev := range e.obs.Events() {
+		if ev == "starvation guard" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("StarvationGuard calls = %d, want 1", n)
 	}
 }
 
@@ -140,7 +146,7 @@ func TestDelayedRetryRemovedWhenContextEnds(t *testing.T) {
 	wantFailed(t, recv(t, ch), executor.ClassCanceled)
 	e.advance(time.Hour)
 	e.noStart()
-	if n := e.local().Metrics().QueueTotal; n != 0 {
+	if n := e.local().Gauges().QueueTotal; n != 0 {
 		t.Fatalf("QueueTotal = %d, want 0", n)
 	}
 }

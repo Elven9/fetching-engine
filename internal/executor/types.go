@@ -146,13 +146,14 @@ type ReaderOptions = profile.ReaderOptions
 type HTTPOptions = profile.HTTPOptions
 
 type Request struct {
-	URL      string
-	Method   string
-	Header   http.Header
-	Body     []byte
-	Identity ResolvedIdentity
-	Reader   *ReaderOptions // reader backend: from the profile
-	HTTP     *HTTPOptions   // http backend: timeouts, max body, redirects
+	RequestID string // the task's request ID, for request-scoped log lines
+	URL       string
+	Method    string
+	Header    http.Header
+	Body      []byte
+	Identity  ResolvedIdentity
+	Reader    *ReaderOptions // reader backend: from the profile
+	HTTP      *HTTPOptions   // http backend: timeouts, max body, redirects
 }
 
 type Response struct {

@@ -1,9 +1,16 @@
 package scheduler_test
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,17 +28,28 @@ type env struct {
 	t   *testing.T
 	clk *schedtest.Clock
 	st  *schedtest.Starter
+	obs *recObserver
+	buf *syncBuffer // the Scheduler's log, JSON lines
 	s   scheduler.Scheduler
 }
 
+// newEnv returns a Scheduler with a recording Observer and a logger at info level.
 func newEnv(t *testing.T, mods ...func(*profile.Engine)) *env {
+	t.Helper()
+	return newEnvLevel(t, slog.LevelInfo, mods...)
+}
+
+// newEnvLevel is newEnv with a logger at level.
+func newEnvLevel(t *testing.T, level slog.Level, mods ...func(*profile.Engine)) *env {
 	t.Helper()
 	eng := profile.BuiltinEngine()
 	for _, m := range mods {
 		m(&eng)
 	}
 	clk, st := schedtest.NewClock(), schedtest.NewStarter()
-	e := &env{t: t, clk: clk, st: st, s: scheduler.New(eng, st, clk)}
+	obs, buf := &recObserver{}, &syncBuffer{}
+	log := slog.New(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: level}))
+	e := &env{t: t, clk: clk, st: st, obs: obs, buf: buf, s: scheduler.New(eng, st, clk, obs, log)}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -41,6 +59,89 @@ func newEnv(t *testing.T, mods ...func(*profile.Engine)) *env {
 }
 
 func (e *env) local() *scheduler.Local { return e.s.(*scheduler.Local) }
+
+// recObserver is a scheduler.Observer that records every call as a line of text.
+type recObserver struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (o *recObserver) add(format string, args ...any) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.events = append(o.events, fmt.Sprintf(format, args...))
+}
+
+func (o *recObserver) Started(t executor.Task, waited time.Duration) {
+	o.add("started %s#%d waited=%v", t.RequestID, t.Attempt, waited)
+}
+
+func (o *recObserver) AttemptFinished(t executor.Task, r executor.AttemptResult) {
+	outcome := "ok"
+	if r.Err != nil {
+		outcome = string(r.Err.Class)
+	}
+	o.add("finished %s#%d %s code=%d", t.RequestID, t.Attempt, outcome, r.Target.Code)
+}
+
+func (o *recObserver) Retried(t executor.Task, reason string, delay time.Duration) {
+	o.add("retried %s#%d reason=%s delay=%v", t.RequestID, t.Attempt, reason, delay)
+}
+
+func (o *recObserver) Paused(t executor.Task, d time.Duration) {
+	o.add("paused %s#%d profile=%s d=%v", t.RequestID, t.Attempt, t.Profile.Name, d)
+}
+
+func (o *recObserver) StarvationGuard() { o.add("starvation guard") }
+
+// Events returns the calls recorded so far, in order.
+func (o *recObserver) Events() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return slices.Clone(o.events)
+}
+
+// wantEvents checks the observer calls recorded so far.
+func (e *env) wantEvents(want ...string) {
+	e.t.Helper()
+	if got := e.obs.Events(); !slices.Equal(got, want) {
+		e.t.Fatalf("observer calls:\n  %s\nwant:\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
+	}
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// logs returns the Scheduler's log lines with message msg, decoded.
+func (e *env) logs(msg string) []map[string]any {
+	e.t.Helper()
+	var out []map[string]any
+	sc := bufio.NewScanner(strings.NewReader(e.buf.String()))
+	for sc.Scan() {
+		var m map[string]any
+		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
+			e.t.Fatalf("log line %q: %v", sc.Text(), err)
+		}
+		if m["msg"] == msg {
+			out = append(out, m)
+		}
+	}
+	return out
+}
 
 // prof is the built-in default profile with pacing out of the way and a known retry policy.
 func prof(mods ...func(*profile.Profile)) *profile.Profile {

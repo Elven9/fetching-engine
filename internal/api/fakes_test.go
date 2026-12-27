@@ -8,11 +8,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Elven9/fetch-engine/internal/admission"
 	"github.com/Elven9/fetch-engine/internal/blob"
@@ -38,7 +41,7 @@ func (f *fakeAdmission) Build(req admission.FetchRequest) (executor.Task, error)
 	if f.err != nil {
 		return executor.Task{}, f.err
 	}
-	return executor.Task{RequestID: req.RequestID, Attempt: 1, URL: req.URL, Method: "GET", Backend: executor.BackendHTTP}, nil
+	return executor.Task{RequestID: req.RequestID, Attempt: 1, URL: req.URL, Method: "GET", Backend: executor.BackendHTTP, Cost: executor.CostHTTP}, nil
 }
 
 func (f *fakeAdmission) last(t *testing.T) admission.FetchRequest {
@@ -211,13 +214,106 @@ type harness struct {
 	adm   *fakeAdmission
 	sched *fakeScheduler
 	store *fakeStore
+	obs   *recordingObserver
+	logs  *logBuffer
 }
 
 func newHarness(token string) *harness {
-	h := &harness{adm: &fakeAdmission{}, store: newFakeStore()}
+	h := &harness{adm: &fakeAdmission{}, store: newFakeStore(), obs: &recordingObserver{}, logs: &logBuffer{}}
 	h.sched = &fakeScheduler{submit: returns(doneResult(textContent("a,b\n1,2\n")))}
-	h.srv = New(Config{Admission: h.adm, Scheduler: h.sched, Blobs: h.store, Token: token})
+	h.srv = New(Config{
+		Admission: h.adm, Scheduler: h.sched, Blobs: h.store, Token: token, Observer: h.obs,
+		Logger: slog.New(slog.NewJSONHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+	})
 	return h
+}
+
+// recordingObserver records every observer call.
+type recordingObserver struct {
+	mu        sync.Mutex
+	requests  []httpRequestCall
+	admitted  []AdmissionOutcome
+	finished  []FetchOutcome
+	blobCalls []blobOpCall
+}
+
+type httpRequestCall struct {
+	route  Route
+	status int
+}
+
+type blobOpCall struct {
+	op     BlobOp
+	result BlobResult
+	bytes  int64
+}
+
+func (o *recordingObserver) HTTPRequest(route Route, status int, d time.Duration) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.requests = append(o.requests, httpRequestCall{route, status})
+}
+
+func (o *recordingObserver) Admitted(a AdmissionOutcome) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.admitted = append(o.admitted, a)
+}
+
+func (o *recordingObserver) FetchFinished(f FetchOutcome) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.finished = append(o.finished, f)
+}
+
+func (o *recordingObserver) BlobOp(op BlobOp, result BlobResult, bytes int64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.blobCalls = append(o.blobCalls, blobOpCall{op, result, bytes})
+}
+
+// calls returns copies of the recorded calls.
+func (o *recordingObserver) calls() (reqs []httpRequestCall, admitted []AdmissionOutcome, finished []FetchOutcome, blobs []blobOpCall) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return slices.Clone(o.requests), slices.Clone(o.admitted), slices.Clone(o.finished), slices.Clone(o.blobCalls)
+}
+
+// logBuffer collects JSON log lines; safe for concurrent use.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// lines returns the decoded log lines whose msg is msg.
+func (b *logBuffer) lines(t *testing.T, msg string) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for line := range strings.SplitSeq(strings.TrimSpace(b.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("log line is not JSON: %v: %s", err, line)
+		}
+		if m["msg"] == msg {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // do sends a request through the server's handler.

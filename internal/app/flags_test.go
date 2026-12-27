@@ -80,6 +80,27 @@ func TestInvalidLogLevelIsAnError(t *testing.T) {
 	}
 }
 
+func TestOpsListenDefaultsToLocalhost9464(t *testing.T) {
+	cfg, err := ConfigFromArgs(nil, envOf(nil), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OpsListen != "127.0.0.1:9464" {
+		t.Errorf("ops listen %q", cfg.OpsListen)
+	}
+}
+
+func TestOpsListenFallsBackToEnvironmentAndFlagWins(t *testing.T) {
+	cfg, err := ConfigFromArgs(nil, envOf(map[string]string{EnvOpsListen: ":9464"}), io.Discard)
+	if err != nil || cfg.OpsListen != ":9464" {
+		t.Fatalf("env ops listen %q, err %v", cfg.OpsListen, err)
+	}
+	cfg, err = ConfigFromArgs([]string{"-ops-listen", "off"}, envOf(map[string]string{EnvOpsListen: ":9464"}), io.Discard)
+	if err != nil || cfg.OpsListen != OpsListenOff {
+		t.Fatalf("flag ops listen %q, err %v", cfg.OpsListen, err)
+	}
+}
+
 func TestTokenHasNoFlag(t *testing.T) {
 	if _, err := ConfigFromArgs([]string{"-token", "x"}, envOf(nil), io.Discard); err == nil {
 		t.Error("-token was accepted; the token must come only from the environment")

@@ -52,7 +52,7 @@ func TestContract(t *testing.T) {
 	if base == "" {
 		t.Skip("FETCH_ENGINE_READER_URL not set; skipping the Reader contract test")
 	}
-	backend := reader.New(base, nil)
+	backend := reader.New(base, nil, nil)
 
 	type want struct {
 		class    executor.Class // "" = a response
@@ -133,7 +133,7 @@ func TestContractIdentityReachesTheTarget(t *testing.T) {
 	if base == "" {
 		t.Skip("FETCH_ENGINE_READER_URL not set; skipping the Reader contract test")
 	}
-	backend := reader.New(base, nil)
+	backend := reader.New(base, nil, nil)
 	id := executor.ResolvedIdentity{
 		Cookies: []*http.Cookie{{Name: "fe_sess", Value: "abc123"}, {Name: "fe_lang", Value: "zh"}},
 		Headers: http.Header{"X-Fe-Token": {"tok-xyz"}},
@@ -169,7 +169,7 @@ func TestContractEveryRespondWithReturnsABody(t *testing.T) {
 	if base == "" {
 		t.Skip("FETCH_ENGINE_READER_URL not set; skipping the Reader contract test")
 	}
-	backend := reader.New(base, nil)
+	backend := reader.New(base, nil, nil)
 	for _, rw := range []string{"markdown", "html", "text"} {
 		t.Run(rw, func(t *testing.T) {
 			opts := profile.BuiltinDefaults().Reader
