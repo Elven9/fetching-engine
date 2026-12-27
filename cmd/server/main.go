@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -15,7 +16,15 @@ import (
 )
 
 func main() {
-	cfg, err := app.ConfigFromArgs(os.Args[1:], os.Getenv, os.Stderr)
+	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "healthcheck" {
+		os.Exit(healthcheck(os.Getenv, &http.Client{Timeout: healthcheckTimeout}, os.Stderr))
+	}
+	if isVersionFlag(args) {
+		printVersion(os.Stdout)
+		return
+	}
+	cfg, err := app.ConfigFromArgs(args, os.Getenv, os.Stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return
 	}
@@ -26,6 +35,7 @@ func main() {
 		os.Exit(1)
 	}
 	cfg.Logger = logger
+	cfg.Version, cfg.Revision = version, revision
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err = app.Run(ctx, cfg, nil)

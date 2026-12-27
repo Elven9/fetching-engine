@@ -28,6 +28,9 @@ const (
 	// DefaultListen is the default listen address: localhost only (api-server.md,
 	// Authentication).
 	DefaultListen = "127.0.0.1:8080"
+	// DefaultOpsListen is the default address of the ops listener (/metrics, /healthz):
+	// localhost only (metrics.md, Ops Listener).
+	DefaultOpsListen = "127.0.0.1:9464"
 	// DefaultDrainTimeout bounds how long in-flight requests may finish during shutdown.
 	DefaultDrainTimeout = 30 * time.Second
 	// schedulerCloseTimeout bounds the wait for running attempts after the API drain.
@@ -45,6 +48,8 @@ type Config struct {
 	DrainTimeout time.Duration // 0 = DefaultDrainTimeout
 	Logger       *slog.Logger  // nil = discard
 	LogLevel     slog.Level    // used by cmd/server to build Logger; debug enables the lease log
+	Version      string        // build version, set by cmd/server from the linker ("dev" if unset)
+	Revision     string        // build revision (git SHA), set by cmd/server ("unknown" if unset)
 
 	// HTTP overrides the HTTP backend's RootCAs, Dial and Resolver. Meant for tests; the zero
 	// value uses the system roots, net.Dialer and net.DefaultResolver. Hello is ignored: it
