@@ -34,6 +34,13 @@ Both files are read once at startup; any change needs a restart. Invalid config,
 secret or a missing required setting stops the server before it listens (exit 1). SIGINT /
 SIGTERM drain the server gracefully. Logs are JSON on stderr.
 
+`fetch-engine -version` prints `fetch-engine <version> (<revision>, <go version>)` and exits 0.
+Release builds set the version and revision with the linker:
+
+```sh
+go build -ldflags "-X main.version=0.2.0 -X main.revision=$(git rev-parse HEAD)" ./cmd/server
+```
+
 ## Checks
 
 ```sh

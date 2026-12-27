@@ -45,6 +45,8 @@ type Config struct {
 	DrainTimeout time.Duration // 0 = DefaultDrainTimeout
 	Logger       *slog.Logger  // nil = discard
 	LogLevel     slog.Level    // used by cmd/server to build Logger; debug enables the lease log
+	Version      string        // build version, set by cmd/server from the linker ("dev" if unset)
+	Revision     string        // build revision (git SHA), set by cmd/server ("unknown" if unset)
 
 	// HTTP overrides the HTTP backend's RootCAs, Dial and Resolver. Meant for tests; the zero
 	// value uses the system roots, net.Dialer and net.DefaultResolver. Hello is ignored: it
