@@ -12,6 +12,7 @@ import (
 func (s *Server) handleBlob(w http.ResponseWriter, r *http.Request) {
 	ref := r.PathValue("ref")
 	rc, meta, err := s.blobs.Get(r.Context(), ref)
+	s.obs.BlobOp(BlobGet, blobResult(err), 0)
 	if err != nil {
 		writeError(w, s.blobError(ref, err))
 		return
@@ -22,13 +23,14 @@ func (s *Server) handleBlob(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.FormatInt(meta.Size, 10))
 	w.WriteHeader(http.StatusOK)
 	if _, err := io.Copy(w, rc); err != nil {
-		s.log.Info("blob stream ended early", "ref", ref, "err", err)
+		s.log.Info("blob stream ended early", "ref", ref, "error", err)
 	}
 }
 
 func (s *Server) handleBlobMeta(w http.ResponseWriter, r *http.Request) {
 	ref := r.PathValue("ref")
 	meta, err := s.blobs.Metadata(r.Context(), ref)
+	s.obs.BlobOp(BlobMeta, blobResult(err), 0)
 	if err != nil {
 		writeError(w, s.blobError(ref, err))
 		return
@@ -40,6 +42,6 @@ func (s *Server) blobError(ref string, err error) *apiError {
 	if errors.Is(err, blob.ErrNotFound) || errors.Is(err, blob.ErrInvalidRef) {
 		return &apiError{status: http.StatusNotFound, code: codeBlobNotFound, msg: "no blob with this ref"}
 	}
-	s.log.Error("blob store failed", "ref", ref, "err", err)
+	s.log.Error("blob store failed", "ref", ref, "error", err)
 	return errInternal()
 }

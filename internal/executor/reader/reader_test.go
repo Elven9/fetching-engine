@@ -39,7 +39,7 @@ func defaultRequest() executor.Request {
 
 func fetch(t *testing.T, srv *httptest.Server, req executor.Request) (executor.Response, *executor.Error) {
 	t.Helper()
-	resp, err := New(srv.URL, srv.Client()).Fetch(context.Background(), req)
+	resp, err := New(srv.URL, srv.Client(), nil).Fetch(context.Background(), req)
 	return resp, asExecError(t, err)
 }
 
@@ -61,7 +61,7 @@ func okEnvelope(data map[string]any) string {
 }
 
 func TestKindIsReader(t *testing.T) {
-	if got := New("http://reader", nil).Kind(); got != executor.BackendReader {
+	if got := New("http://reader", nil, nil).Kind(); got != executor.BackendReader {
 		t.Fatalf("Kind() = %q, want %q", got, executor.BackendReader)
 	}
 }
@@ -104,7 +104,7 @@ func TestRequestShape(t *testing.T) {
 			Timeout: 2500 * time.Millisecond,
 		},
 	}
-	if _, err := New(srv.URL+"/", srv.Client()).Fetch(context.Background(), req); err != nil {
+	if _, err := New(srv.URL+"/", srv.Client(), nil).Fetch(context.Background(), req); err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
 
@@ -155,7 +155,7 @@ func TestRequestOmitsEmptyOptionalFields(t *testing.T) {
 	defer srv.Close()
 
 	req := executor.Request{URL: targetURL, Reader: &profile.ReaderOptions{Timeout: 30 * time.Second}}
-	if _, err := New(srv.URL, srv.Client()).Fetch(context.Background(), req); err != nil {
+	if _, err := New(srv.URL, srv.Client(), nil).Fetch(context.Background(), req); err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
 	want := map[string]any{"url": targetURL, "base": "final", "timeout": float64(30)}
@@ -230,8 +230,7 @@ func TestAdvisoryWarningsAreLoggedNotReturned(t *testing.T) {
 		"warning": "This page contains hidden iframe\nTarget URL returned error 404: Not Found\nThis page contains shadow DOM",
 	}))
 	var logs bytes.Buffer
-	b := New(srv.URL, srv.Client())
-	b.log = slog.New(slog.NewTextHandler(&logs, nil))
+	b := New(srv.URL, srv.Client(), slog.New(slog.NewTextHandler(&logs, nil)))
 
 	resp, err := b.Fetch(context.Background(), defaultRequest())
 	if err != nil {
@@ -248,6 +247,38 @@ func TestAdvisoryWarningsAreLoggedNotReturned(t *testing.T) {
 	}
 	if strings.Contains(out, "returned error") {
 		t.Errorf("target-status line was logged as advisory: %q", out)
+	}
+}
+
+func TestAdvisoryWarningLogsRequestIDAndRedactedTarget(t *testing.T) {
+	srv := recorded(t, 200, okEnvelope(map[string]any{"url": targetURL, "content": "c", "warning": "This page contains hidden iframe"}))
+	var logs bytes.Buffer
+	b := New(srv.URL, srv.Client(), slog.New(slog.NewJSONHandler(&logs, nil)))
+	req := defaultRequest()
+	req.RequestID = "01JH0000000000000000000000"
+	req.URL = "https://user:pw@Example.com/page?token=s3cret#frag"
+
+	if _, err := b.Fetch(context.Background(), req); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+
+	var line map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &line); err != nil {
+		t.Fatalf("log is not one JSON line: %v: %s", err, logs.String())
+	}
+	want := map[string]any{
+		"msg": "reader advisory warning", "request_id": req.RequestID,
+		"host": "example.com", "path": "/page", "warning": "This page contains hidden iframe",
+	}
+	for k, v := range want {
+		if line[k] != v {
+			t.Errorf("%s = %v, want %v", k, line[k], v)
+		}
+	}
+	for _, secret := range []string{"token", "s3cret", "frag", "pw", "url"} {
+		if strings.Contains(logs.String(), secret) {
+			t.Errorf("log line contains %q: %s", secret, logs.String())
+		}
 	}
 }
 
@@ -411,7 +442,7 @@ func TestUnreachableReaderIsBackendUnavailable(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	addr := srv.URL
 	srv.Close()
-	_, err := New(addr, nil).Fetch(context.Background(), defaultRequest())
+	_, err := New(addr, nil, nil).Fetch(context.Background(), defaultRequest())
 	if xe := asExecError(t, err); xe == nil || xe.Class != executor.ClassBackendUnavailable {
 		t.Errorf("err = %v, want backend_unavailable", err)
 	}
@@ -441,7 +472,7 @@ func TestOwnDeadlineExpiredIsTargetTimeout(t *testing.T) {
 	srv := slowReader(t)
 	req := executor.Request{URL: targetURL, Reader: &profile.ReaderOptions{Timeout: 50 * time.Millisecond}}
 	start := time.Now()
-	_, err := New(srv.URL, srv.Client()).Fetch(context.Background(), req)
+	_, err := New(srv.URL, srv.Client(), nil).Fetch(context.Background(), req)
 	if xe := asExecError(t, err); xe == nil || xe.Class != executor.ClassTargetTimeout {
 		t.Errorf("err = %v, want target_timeout", err)
 	}
@@ -454,7 +485,7 @@ func TestCallerCancelIsCanceled(t *testing.T) {
 	srv := slowReader(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(50*time.Millisecond, cancel)
-	_, err := New(srv.URL, srv.Client()).Fetch(ctx, defaultRequest())
+	_, err := New(srv.URL, srv.Client(), nil).Fetch(ctx, defaultRequest())
 	if xe := asExecError(t, err); xe == nil || xe.Class != executor.ClassCanceled {
 		t.Errorf("err = %v, want canceled", err)
 	}

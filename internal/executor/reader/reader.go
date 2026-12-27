@@ -20,6 +20,7 @@ import (
 
 	"github.com/Elven9/fetch-engine/internal/executor"
 	"github.com/Elven9/fetch-engine/internal/profile"
+	"github.com/Elven9/fetch-engine/internal/redact"
 )
 
 // deadlineMargin is added to the profile's Reader timeout to get our own deadline. Reader can
@@ -47,15 +48,19 @@ type Backend struct {
 var _ executor.Backend = (*Backend)(nil)
 
 // New returns a Reader adapter that posts to baseURL. A nil client gets a plain net/http
-// client without a global timeout; deadlines come from the request context.
-func New(baseURL string, client *http.Client) *Backend {
+// client without a global timeout; deadlines come from the request context. A nil log
+// discards the adapter's log lines.
+func New(baseURL string, client *http.Client, log *slog.Logger) *Backend {
 	if client == nil {
 		client = &http.Client{}
+	}
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
 	}
 	return &Backend{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		client:  client,
-		log:     slog.Default(),
+		log:     log,
 	}
 }
 
@@ -97,7 +102,7 @@ func (b *Backend) Fetch(ctx context.Context, req executor.Request) (executor.Res
 	if resp.StatusCode != http.StatusOK {
 		return executor.Response{}, mapFailure(resp.StatusCode, raw)
 	}
-	return b.mapSuccess(req.URL, raw, opts.RespondWith)
+	return b.mapSuccess(req, raw, opts.RespondWith)
 }
 
 // readerOptions returns the request's Reader options, or the built-in defaults when absent.
@@ -247,7 +252,7 @@ func (d successData) body(respondWith string) string {
 	}
 }
 
-func (b *Backend) mapSuccess(target string, raw []byte, respondWith string) (executor.Response, error) {
+func (b *Backend) mapSuccess(req executor.Request, raw []byte, respondWith string) (executor.Response, error) {
 	var env successEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return executor.Response{}, executor.NewError(executor.ClassReaderContract, "reader 200 body is not JSON: "+err.Error())
@@ -277,7 +282,8 @@ func (b *Backend) mapSuccess(target string, raw []byte, respondWith string) (exe
 			found = true
 			continue
 		}
-		b.log.Info("reader advisory warning", "url", target, "warning", line)
+		host, path := redact.Target(req.URL)
+		b.log.Info("reader advisory warning", "request_id", req.RequestID, "host", host, "path", path, "warning", line)
 	}
 	return res, nil
 }

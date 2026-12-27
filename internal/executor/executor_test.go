@@ -334,6 +334,15 @@ func TestHTTPBackendRequestCarriesTaskAndHTTPOptions(t *testing.T) {
 	}
 }
 
+func TestBackendRequestCarriesTheTaskRequestID(t *testing.T) {
+	b := &fakeBackend{kind: BackendReader, resp: okResponse()}
+	task := newTask(BackendReader)
+	run(t, singleBackend(b), context.Background(), task, &countLease{})
+	if b.got.RequestID != task.RequestID || task.RequestID == "" {
+		t.Fatalf("Request.RequestID = %q, want %q", b.got.RequestID, task.RequestID)
+	}
+}
+
 func TestReaderBackendRequestCarriesReaderOptions(t *testing.T) {
 	b := &fakeBackend{kind: BackendReader, resp: okResponse()}
 	task := newTask(BackendReader)
